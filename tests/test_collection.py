@@ -2,6 +2,7 @@
 
 from unittest.mock import AsyncMock, MagicMock
 
+import msgspec
 import pytest
 
 from auniqorm import (
@@ -195,6 +196,20 @@ def test_sync_collection(driver) -> None:
     assert repr(users) == "Collection('users')"
     assert users.find({"n": 1}) == [{"n": 1}]
     assert users.update_one({"n": 1}, set={"n": 2}) == 1
+
+
+def test_bulk_write_result_is_msgspec_struct() -> None:
+    result = BulkWriteResult()
+
+    assert msgspec.to_builtins(result) == {
+        "inserted_count": 0,
+        "matched_count": 0,
+        "modified_count": 0,
+        "deleted_count": 0,
+        "upserted_count": 0,
+        "upserted_ids": {},
+    }
+    assert result.upserted_ids is not BulkWriteResult().upserted_ids
 
 
 async def test_bulk_write_builds_wire_statements(users, driver) -> None:
