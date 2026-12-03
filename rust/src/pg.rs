@@ -205,6 +205,11 @@ impl PgEngine {
         self.query(py, sql, params, Fetch::Execute)
     }
 
+    /// The number of rows affected by the statement.
+    fn execute_count<'py>(&self, py: Python<'py>, sql: String, params: Arg<'py>) -> Fut<'py> {
+        self.query(py, sql, params, Fetch::Execute)
+    }
+
     fn fetch_all<'py>(&self, py: Python<'py>, sql: String, params: Arg<'py>) -> Fut<'py> {
         self.query(py, sql, params, Fetch::All)
     }
@@ -316,6 +321,11 @@ impl PgTransaction {
     }
 
     fn execute<'py>(&self, py: Python<'py>, sql: String, params: Arg<'py>) -> Fut<'py> {
+        self.query(py, sql, params, Fetch::Execute)
+    }
+
+    /// The number of rows affected by the statement.
+    fn execute_count<'py>(&self, py: Python<'py>, sql: String, params: Arg<'py>) -> Fut<'py> {
         self.query(py, sql, params, Fetch::Execute)
     }
 
