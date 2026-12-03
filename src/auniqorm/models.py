@@ -2796,7 +2796,11 @@ class AUniqORMBase(
             raise ValueError(
                 "defaults cannot be combined with for_update='skip_locked'"
             )
-        lock_sql = cls._for_update_sql(for_update, dialect, select_related)
+        lock_sql = (
+            cls._for_update_sql(for_update, dialect, select_related)
+            if for_update is not False
+            else ""
+        )
         if select_related:
             conditions, values, _ = cls._build_conditions(kwargs, dialect)
             where_clause = " AND ".join(conditions)
@@ -2889,7 +2893,11 @@ class AUniqORMBase(
             raise RuntimeError("Model not bound to a database.")
 
         dialect = cls.__database__.protocol
-        lock_sql = cls._for_update_sql(for_update, dialect, select_related)
+        lock_sql = (
+            cls._for_update_sql(for_update, dialect, select_related)
+            if for_update is not False
+            else ""
+        )
         if not args and not kwargs:
             where_clause = ""
             values: list[Any] = []
