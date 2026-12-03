@@ -8,18 +8,20 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import re
 import sys
 import types as _stdlib_types
 import weakref
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextvars import ContextVar
 from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
+    Literal,
     Self,
     Union,
     cast,
@@ -44,6 +46,8 @@ if TYPE_CHECKING:
     from auniqorm.connection import Database
 
 logger = logging.getLogger("auniqorm")
+
+UNSET = msgspec.UNSET
 
 # Cap for caches whose keys vary at runtime (F literals, order_by lists).
 _CACHE_LIMIT = 4096
@@ -421,9 +425,9 @@ class ManyToMany:
         # Find source PK field
         src_pk: str | None = None
         for name, meta in zip(
-            source_model.__struct_fields__, source_model.__struct_defaults__
+            source_model.__struct_fields__, source_model.__column_meta__
         ):
-            if isinstance(meta, Column) and meta.primary_key:
+            if meta is not None and meta.primary_key:
                 src_pk = name
                 break
         if src_pk is None:
@@ -466,9 +470,9 @@ class ManyToMany:
         # Find target PK
         tgt_pk: str | None = None
         for name, meta in zip(
-            target_model.__struct_fields__, target_model.__struct_defaults__
+            target_model.__struct_fields__, target_model.__column_meta__
         ):
-            if isinstance(meta, Column) and meta.primary_key:
+            if meta is not None and meta.primary_key:
                 tgt_pk = name
                 break
         if tgt_pk is None:
@@ -517,9 +521,9 @@ class ManyToManyManager:
         # Find target PK
         tgt_pk: str | None = None
         for name, meta in zip(
-            target_model.__struct_fields__, target_model.__struct_defaults__
+            target_model.__struct_fields__, target_model.__column_meta__
         ):
-            if isinstance(meta, Column) and meta.primary_key:
+            if meta is not None and meta.primary_key:
                 tgt_pk = name
                 break
         if tgt_pk is None:
@@ -634,11 +638,11 @@ class ManyToManyManager:
     def _get_source_pk(self) -> Any:
         source_model = type(self._instance)
         for name, meta in zip(
-            source_model.__struct_fields__, source_model.__struct_defaults__
+            source_model.__struct_fields__, source_model.__column_meta__
         ):
-            if isinstance(meta, Column) and meta.primary_key:
+            if meta is not None and meta.primary_key:
                 val = getattr(self._instance, name)
-                if val is None or isinstance(val, Column):
+                if val is None or val is UNSET:
                     raise ValueError("Source instance has no PK value")
                 return val
         raise ValueError("Source model has no primary key")
@@ -646,9 +650,9 @@ class ManyToManyManager:
     def _get_target_pk(self, target: AUniqORMBase) -> str:
         target_model = type(target)
         for name, meta in zip(
-            target_model.__struct_fields__, target_model.__struct_defaults__
+            target_model.__struct_fields__, target_model.__column_meta__
         ):
-            if isinstance(meta, Column) and meta.primary_key:
+            if meta is not None and meta.primary_key:
                 return name
         raise ValueError("Target model has no primary key")
 
@@ -759,6 +763,34 @@ class ModelRegistry:
 _update_where_cache: dict[tuple[Any, ...], tuple[str, list[tuple[str, str]]]] = {}
 
 
+def _default_value(meta: Column) -> Any:
+    """A fresh Python-side default for *meta*, or ``UNSET`` if it has none.
+
+    ``UNSET`` marks fields only the database can fill (auto-increment keys,
+    server defaults and required columns): ``insert()`` leaves them out and
+    msgspec omits them when encoding.
+    """
+    if meta.default_factory is not None:
+        return meta.default_factory()
+    default = meta.default
+    if default is not None:
+        if isinstance(default, (list, dict, set, bytearray)):
+            return copy.deepcopy(default)
+        return default
+    if meta.nullable and not meta.primary_key and not meta.server_default:
+        return None
+    return UNSET
+
+
+def _struct_default(meta: Column) -> Any:
+    """The msgspec default for a field: the real default, never a Column."""
+    if meta.default_factory is not None:
+        return msgspec.field(default_factory=meta.default_factory)
+    if isinstance(meta.default, (list, dict, set, bytearray)):
+        return msgspec.field(default_factory=lambda: _default_value(meta))
+    return _default_value(meta)
+
+
 def _acceptable_types(annotation: Any) -> tuple[type, ...] | None:
     """Runtime types acceptable for an annotation, or ``None`` if unknown.
 
@@ -804,6 +836,8 @@ class AUniqORMBaseMeta(msgspec.StructMeta):
         __abstract__: bool
         __database__: Database | None
         __query_fields__: frozenset[str]
+        __columns__: dict[str, Column]
+        __column_meta__: tuple[Column, ...]
 
     def __setattr__(self, name: str, value: Any) -> None:
         # Table names are interpolated into SQL, so check them on every write.
@@ -855,6 +889,7 @@ class AUniqORMBaseMeta(msgspec.StructMeta):
         else:
             annotations = namespace.get("__annotations__", {})
 
+        own: dict[str, Column] = {}
         for field_name in list(annotations):
             # ClassVars and dunders are not columns; rewriting them would
             # replace a model's own class attributes with Column instances.
@@ -867,27 +902,47 @@ class AUniqORMBaseMeta(msgspec.StructMeta):
                 # Bare annotation — auto-add Column() with nullable
                 # inferred from the type hint.
                 nullable = "None" in ann_str or "Optional" in ann_str
-                namespace[field_name] = Column(nullable=nullable)
-                continue
-
-            if isinstance(value, Column):
-                # Already a Column — validate what we can.
-                if value.server_default and not isinstance(value.server_default, str):
-                    raise TypeError(
-                        f"Field '{field_name}' has an invalid server_default; "
-                        "must be a string representing a SQL expression"
-                    )
-            elif callable(value) and not isinstance(value, type):
-                # A bare callable (e.g. ``lambda: []``) → default_factory
-                namespace[field_name] = Column(default_factory=value)
-            elif isinstance(value, type) and issubclass(value, (list, dict, set)):
-                # A mutable container type used as factory (e.g. ``list``)
-                namespace[field_name] = Column(default_factory=value)
+                meta = Column(nullable=nullable)
             else:
-                # Plain scalar default
-                namespace[field_name] = Column(default=value)
+                if isinstance(value, Column):
+                    # Already a Column — validate what we can.
+                    if value.server_default and not isinstance(
+                        value.server_default, str
+                    ):
+                        raise TypeError(
+                            f"Field '{field_name}' has an invalid server_default; "
+                            "must be a string representing a SQL expression"
+                        )
+                    meta = value
+                elif callable(value) and not isinstance(value, type):
+                    # A bare callable (e.g. ``lambda: []``) → default_factory
+                    meta = Column(default_factory=value)
+                elif isinstance(value, type) and issubclass(value, (list, dict, set)):
+                    # A mutable container type used as factory (e.g. ``list``)
+                    meta = Column(default_factory=value)
+                else:
+                    # Plain scalar default
+                    meta = Column(default=value)
+
+            # Column keeps the schema metadata; the struct field itself holds
+            # the real default so instances never carry a Column object.
+            own[field_name] = meta
+            namespace[field_name] = _struct_default(meta)
 
         cls = super().__new__(mcls, name, bases, namespace, **kwargs)
+
+        inherited: dict[str, Column] = {}
+        for base in reversed(cls.__mro__[1:]):
+            inherited.update(base.__dict__.get("__columns__", {}))
+        inherited.update(own)
+        cls.__columns__ = {
+            field: inherited[field]
+            for field in cls.__struct_fields__
+            if field in inherited
+        }
+        cls.__column_meta__ = tuple(
+            cls.__columns__.get(field, Column()) for field in cls.__struct_fields__
+        )
 
         if is_base:
             return cls
@@ -895,8 +950,8 @@ class AUniqORMBaseMeta(msgspec.StructMeta):
         # Names are interpolated into DDL and queries unquoted.
         for field_name in cls.__struct_fields__:
             validate_identifier(field_name, f"column name on model {name}")
-        for meta in cls.__struct_defaults__:
-            if isinstance(meta, Column) and meta.foreign_key:
+        for meta in cls.__columns__.values():
+            if meta.foreign_key:
                 validate_identifier(meta.foreign_key, "foreign key", 3)
         cls.__query_fields__ = frozenset(cls.__struct_fields__)
 
@@ -929,7 +984,6 @@ class AUniqORMBaseMeta(msgspec.StructMeta):
 class AUniqORMBase(
     msgspec.Struct,
     kw_only=True,
-    omit_defaults=True,
     repr_omit_defaults=True,
     dict=True,
     metaclass=AUniqORMBaseMeta,
@@ -976,6 +1030,8 @@ class AUniqORMBase(
         __get_sql_cache__: ClassVar[dict[tuple[tuple[str, ...], str], str]]
         __order_by_cache__: ClassVar[dict[Any, str]]
         __query_fields__: ClassVar[frozenset[str]]
+        __columns__: ClassVar[dict[str, Column]]
+        __column_meta__: ClassVar[tuple[Column, ...]]
 
     def __getattribute__(self, name: str) -> Any:
         if name == "__database__":
@@ -993,11 +1049,11 @@ class AUniqORMBase(
         base_name = bases[-1].__name__
         suffix = "" if len(bases) == 1 else f"[{bases[-2].__name__}]"
         field_parts = [f"{base_name}{suffix}:"]
-        for (field, annotation), default in zip(
-            annotations.items(), self.__struct_defaults__
-        ):
+        for (field, annotation), meta in zip(annotations.items(), self.__column_meta__):
             value = getattr(self, field)
-            if self.__struct_config__.repr_omit_defaults and value is default:
+            if self.__struct_config__.repr_omit_defaults and (
+                value is UNSET or (meta is not None and value == _default_value(meta))
+            ):
                 continue
 
             type_name = (
@@ -1027,8 +1083,8 @@ class AUniqORMBase(
                 continue
             types_tuple = _acceptable_types(ann)
             if types_tuple is not None:
-                # Always tolerate Column sentinels (server-default placeholders).
-                cache[field] = types_tuple + (Column,)
+                # Always tolerate UNSET (placeholders for database-filled values).
+                cache[field] = types_tuple + (msgspec.UnsetType,)
         cls.__field_types_cache__ = cache
         return cache
 
@@ -1078,7 +1134,9 @@ class AUniqORMBase(
             value = self._json_decode(value)
         types_tuple = type(self)._field_types().get(field)
         if types_tuple is not None and not isinstance(value, types_tuple):
-            expected = " | ".join(t.__name__ for t in types_tuple if t is not Column)
+            expected = " | ".join(
+                t.__name__ for t in types_tuple if t is not msgspec.UnsetType
+            )
             raise TypeError(
                 f"{type(self).__name__}.{field}: database returned "
                 f"{type(value).__name__}={value!r} but field is annotated "
@@ -1114,9 +1172,7 @@ class AUniqORMBase(
         await cls._sync_columns(db, ddl)
 
         # Create indexes for fields marked with index=True
-        for column_name, column_meta in zip(
-            cls.__struct_fields__, cls.__struct_defaults__
-        ):
+        for column_name, column_meta in zip(cls.__struct_fields__, cls.__column_meta__):
             if (
                 column_meta.index
                 and not column_meta.primary_key
@@ -1144,7 +1200,7 @@ class AUniqORMBase(
         resolved_hints = get_type_hints(cls)
         pending = [
             (name, resolved_hints[name], meta)
-            for name, meta in zip(resolved_hints, cls.__struct_defaults__)
+            for name, meta in zip(resolved_hints, cls.__column_meta__)
             if name not in existing
         ]
 
@@ -1214,19 +1270,13 @@ class AUniqORMBase(
         placeholders = []
 
         idx = 1
-        for column, column_meta in zip(
-            self.__struct_fields__, self.__struct_defaults__
-        ):
+        for column, column_meta in zip(self.__struct_fields__, self.__column_meta__):
             value = getattr(self, column, None)
 
-            # Skip primary keys with None value (auto-increment)
-            if column_meta and column_meta.primary_key and value is column_meta:
+            # Skip fields only the database can fill (auto-increment keys and
+            # server defaults); RETURNING reads them back below.
+            if value is UNSET:
                 continue
-
-            # Skip fields still holding their Column sentinel (use server default)
-            if isinstance(value, Column):
-                continue
-
             columns.append(column)
             # PostgreSQL serialises JSON via asyncpg codecs; other backends have
             # no native codec, so encode JSON containers to text here.
@@ -1267,12 +1317,12 @@ class AUniqORMBase(
         has_server_defaults = False
         pk_field: str | None = None
 
-        for name, meta in zip(self.__struct_fields__, self.__struct_defaults__):
+        for name, meta in zip(self.__struct_fields__, self.__column_meta__):
             if meta.primary_key:
                 pk_field = name
-                if isinstance(getattr(self, name, None), Column):
+                if getattr(self, name, None) is UNSET:
                     has_auto_pk = True
-            elif isinstance(getattr(self, name, None), Column):
+            elif getattr(self, name, None) is UNSET:
                 has_server_defaults = True
 
         if dialect == "sqlite":
@@ -1351,17 +1401,14 @@ class AUniqORMBase(
 
         # Determine insertable columns from the first instance
         columns: list[str] = []
-        for col_name, col_meta in zip(cls.__struct_fields__, cls.__struct_defaults__):
-            val = getattr(instances[0], col_name, None)
-            if col_meta and col_meta.primary_key and val is col_meta:
-                continue
-            if isinstance(val, Column):
+        for col_name in cls.__struct_fields__:
+            if getattr(instances[0], col_name, None) is UNSET:
                 continue
             columns.append(col_name)
 
         if dialect == "postgresql":
             # Map each column to its PostgreSQL type for the array cast.
-            meta_map = dict(zip(cls.__struct_fields__, cls.__struct_defaults__))
+            meta_map = cls.__columns__
 
             col_arrays: list[list[Any]] = []
             casts: list[str] = []
@@ -1470,8 +1517,8 @@ class AUniqORMBase(
 
         # Find primary key field
         pk_field: str | None = None
-        for name, meta in zip(cls.__struct_fields__, cls.__struct_defaults__):
-            if isinstance(meta, Column) and meta.primary_key:
+        for name, meta in zip(cls.__struct_fields__, cls.__column_meta__):
+            if meta is not None and meta.primary_key:
                 pk_field = name
                 break
 
@@ -1483,7 +1530,7 @@ class AUniqORMBase(
         pk_values = []
         for inst in instances:
             pk_val = getattr(inst, pk_field)
-            if pk_val is None or isinstance(pk_val, Column):
+            if pk_val is None or pk_val is UNSET:
                 raise ValueError(
                     "Cannot bulk_update: instance missing primary key value"
                 )
@@ -1491,7 +1538,7 @@ class AUniqORMBase(
 
         if dialect == "postgresql":
             hints = get_type_hints(cls)
-            meta_map = dict(zip(cls.__struct_fields__, cls.__struct_defaults__))
+            meta_map = cls.__columns__
 
             # Build arrays: one for PK + one per update field
             pk_array = pk_values
@@ -1952,20 +1999,51 @@ class AUniqORMBase(
         expressions::
 
             await task.update(status="done", updated_at=RawSQL("NOW()"))
+
+        The row is matched by primary key only.  To make the write conditional
+        on the row not having changed in the meantime, use :meth:`update_if`.
         """
+        await self._update_row(None, kwargs)
+
+    async def update_if(self, expected: Mapping[str, Any], /, **kwargs: Any) -> bool:
+        """Update this instance only if the row still holds the *expected* values.
+
+        The primary key plus every ``expected`` column must match, in a single
+        ``UPDATE``, so a concurrent change is detected instead of overwritten
+        (optimistic locking).  Returns ``True`` when the row was updated and
+        ``False`` when it no longer matches; the instance is only modified on
+        success.  A ``None`` expectation matches ``NULL``, and keys may use the
+        filter lookups of :meth:`filter` (``version__gte``)::
+
+            if not await invoice.update_if(
+                {"version": request.version},
+                status="issued",
+                version=F("version") + 1,
+            ):
+                raise Conflict("Invoice changed; reload and try again")
+
+        Raises :class:`QueryError` if the driver cannot report affected rows.
+        """
+        if not expected:
+            raise ValueError("update_if() requires at least one expected value")
+        return await self._update_row(expected, kwargs)
+
+    async def _update_row(
+        self, expected: Mapping[str, Any] | None, kwargs: dict[str, Any]
+    ) -> bool:
         if self.__database__ is None:
             raise RuntimeError("Model not bound to a database.")
 
         # Find primary key
         pk_field = None
         pk_value = None
-        for name, meta in zip(self.__struct_fields__, self.__struct_defaults__):
-            if isinstance(meta, Column) and meta.primary_key:
+        for name, meta in zip(self.__struct_fields__, self.__column_meta__):
+            if meta is not None and meta.primary_key:
                 pk_field = name
                 pk_value = getattr(self, name)
                 break
 
-        if pk_field is None or pk_value is None:
+        if pk_field is None or pk_value is None or pk_value is UNSET:
             raise ValueError("Cannot update: no primary key defined or value is None")
         type(self)._validate_assignments(kwargs)
 
@@ -1978,6 +2056,7 @@ class AUniqORMBase(
         values: list[Any] = []
         idx = 1
         raw_fields: list[str] = []
+        local_values: dict[str, Any] = {}
 
         for field, value in kwargs.items():
             if isinstance(value, RawSQL):
@@ -1998,19 +2077,40 @@ class AUniqORMBase(
                 else:
                     set_parts.append(f"{field} = {placeholder_style}")
                 values.append(value)
-                # Update local instance
-                setattr(self, field, value)
+                local_values[field] = value
 
         set_clause = ", ".join(set_parts)
 
-        if placeholder_style == "$":
-            where_clause = f"{pk_field} = ${idx}"
+        if expected is None:
+            if placeholder_style == "$":
+                where_clause = f"{pk_field} = ${idx}"
+            else:
+                where_clause = f"{pk_field} = {placeholder_style}"
+            values.append(pk_value)
         else:
-            where_clause = f"{pk_field} = {placeholder_style}"
-        values.append(pk_value)
+            conditions: dict[str, Any] = {pk_field: pk_value}
+            for key, value in expected.items():
+                if value is None:
+                    conditions[f"{key}__isnull"] = True
+                else:
+                    conditions[key] = value
+            where_clause, condition_values, _ = type(self)._build_where(
+                (), conditions, dialect, idx_start=idx
+            )
+            values.extend(condition_values)
 
         sql = f"UPDATE {self.__table_name__} SET {set_clause} WHERE {where_clause}"
-        await self.__database__.execute(sql, values)
+        if expected is None:
+            await self.__database__.execute(sql, values)
+        else:
+            affected = await self.__database__.execute_rowcount(sql, values)
+            if affected < 0:
+                raise QueryError("This driver cannot report affected rows")
+            if affected == 0:
+                return False
+
+        for field, value in local_values.items():
+            setattr(self, field, value)
 
         # Re-fetch to sync local state for RawSQL/F fields
         if raw_fields:
@@ -2018,13 +2118,14 @@ class AUniqORMBase(
             if refreshed is not None:
                 for field in raw_fields:
                     self._writeback(field, getattr(refreshed, field))
+        return True
 
     async def sync(self) -> None:
         """Synchronise this instance with the database.
 
         Behaviour depends on primary key state:
 
-        - **No PK value** (or PK still holds the Column sentinel): INSERT the
+        - **No PK value** (or PK still ``UNSET``): INSERT the
           instance and populate all server-generated fields (auto PK, defaults).
         - **Has PK value**: UPDATE all mutable fields to the database, then
           re-fetch the row to pick up any server-side changes (triggers,
@@ -2038,11 +2139,11 @@ class AUniqORMBase(
         # Determine PK field and whether it has a real value
         pk_field: str | None = None
         pk_value: Any = None
-        for name, meta in zip(self.__struct_fields__, self.__struct_defaults__):
-            if isinstance(meta, Column) and meta.primary_key:
+        for name, meta in zip(self.__struct_fields__, self.__column_meta__):
+            if meta is not None and meta.primary_key:
                 pk_field = name
                 raw = getattr(self, name)
-                if not isinstance(raw, Column):
+                if raw is not UNSET:
                     pk_value = raw
                 break
 
@@ -2064,12 +2165,12 @@ class AUniqORMBase(
         values: list[Any] = []
         idx = 1
 
-        for field_name, meta in zip(self.__struct_fields__, self.__struct_defaults__):
-            if isinstance(meta, Column) and meta.primary_key:
+        for field_name, meta in zip(self.__struct_fields__, self.__column_meta__):
+            if meta is not None and meta.primary_key:
                 continue
             value = getattr(self, field_name)
-            if isinstance(value, Column):
-                continue  # field still at sentinel — skip
+            if value is UNSET:
+                continue  # database-filled field — skip
             if placeholder_style == "$":
                 set_parts.append(f"{field_name} = ${idx}")
                 idx += 1
@@ -2106,13 +2207,13 @@ class AUniqORMBase(
         # Find primary key
         pk_field = None
         pk_value = None
-        for name, meta in zip(self.__struct_fields__, self.__struct_defaults__):
-            if isinstance(meta, Column) and meta.primary_key:
+        for name, meta in zip(self.__struct_fields__, self.__column_meta__):
+            if meta is not None and meta.primary_key:
                 pk_field = name
                 pk_value = getattr(self, name)
                 break
 
-        if pk_field is None or pk_value is None:
+        if pk_field is None or pk_value is None or pk_value is UNSET:
             raise ValueError("Cannot delete: no primary key defined or value is None")
 
         dialect = self.__database__.protocol
@@ -2152,10 +2253,13 @@ class AUniqORMBase(
         await db.execute(sql, values)
 
     @classmethod
-    async def update_where(
-        cls, values: dict[str, Any], *args: Q, **kwargs: Any
-    ) -> None:
+    async def update_where(cls, values: dict[str, Any], *args: Q, **kwargs: Any) -> int:
         """Update all rows matching the given filters.
+
+        Returns the number of rows matched, which is how an optimistic update
+        notices a concurrent change: filter on the expected version and check
+        for ``0``.  It is ``-1`` for a driver that cannot report affected rows,
+        and ``1`` when ``defaults`` created the row instead.
 
         Parameters
         ----------
@@ -2229,8 +2333,7 @@ class AUniqORMBase(
                         params.extend(values[key].params)
                     else:
                         params.append(kwargs[key])
-                await db.execute(sql, params)
-                return
+                return await db.execute_rowcount(sql, params)
 
             # Build SQL and cache it
             cls._validate_assignments(values)
@@ -2280,8 +2383,7 @@ class AUniqORMBase(
                 if len(_update_where_cache) >= _CACHE_LIMIT:
                     _update_where_cache.clear()
                 _update_where_cache[cache_key] = (sql, param_indices_build)
-                await db.execute(sql, params)
-                return
+                return await db.execute_rowcount(sql, params)
 
         # General path
         cls._validate_assignments(values)
@@ -2332,9 +2434,9 @@ class AUniqORMBase(
                 }
                 create_data = {**kwargs, **defaults, **plain_values}
                 await cls(**create_data).insert()
-                return
+                return 1
 
-        await db.execute(sql, params)
+        return await db.execute_rowcount(sql, params)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert model to dictionary."""
@@ -2518,8 +2620,8 @@ class AUniqORMBase(
         fk_field = f"{name}_id"
 
         # Find the Column metadata for the FK field
-        for field_name, meta in zip(cls.__struct_fields__, cls.__struct_defaults__):
-            if field_name == fk_field and isinstance(meta, Column) and meta.foreign_key:
+        for field_name, meta in zip(cls.__struct_fields__, cls.__column_meta__):
+            if field_name == fk_field and meta is not None and meta.foreign_key:
                 # Parse "table.column" reference
                 ref_table, ref_col = meta.foreign_key.rsplit(".", 1)
                 target_model = ModelRegistry.get_model(ref_table)
@@ -2564,7 +2666,7 @@ class AUniqORMBase(
             fk_field, ref_col, target_model = self.__class__._resolve_relation(name)
             fk_value = getattr(self, fk_field)
 
-            if fk_value is None or isinstance(fk_value, Column):
+            if fk_value is None or fk_value is UNSET:
                 result: AUniqORMBase | list[AUniqORMBase] | None = None
             else:
                 result = await target_model.get(**{ref_col: fk_value})
@@ -2601,8 +2703,8 @@ class AUniqORMBase(
         """
         # Find our PK field
         our_pk: str | None = None
-        for field_name, meta in zip(cls.__struct_fields__, cls.__struct_defaults__):
-            if isinstance(meta, Column) and meta.primary_key:
+        for field_name, meta in zip(cls.__struct_fields__, cls.__column_meta__):
+            if meta is not None and meta.primary_key:
                 our_pk = field_name
                 break
         if our_pk is None:
@@ -2615,9 +2717,9 @@ class AUniqORMBase(
 
         # Check if that model has a FK pointing at our table
         for field_name, meta in zip(
-            target_model.__struct_fields__, target_model.__struct_defaults__
+            target_model.__struct_fields__, target_model.__column_meta__
         ):
-            if isinstance(meta, Column) and meta.foreign_key:
+            if meta is not None and meta.foreign_key:
                 ref_table, _ = meta.foreign_key.rsplit(".", 1)
                 if ref_table == cls.__table_name__:
                     return target_model, field_name, our_pk
@@ -2625,11 +2727,43 @@ class AUniqORMBase(
         return None
 
     @classmethod
+    def _for_update_sql(
+        cls,
+        for_update: bool | Literal["nowait", "skip_locked"],
+        dialect: str,
+        select_related: list[str] | None = None,
+    ) -> str:
+        """The row-locking clause for ``get``/``filter``; ``""`` when not locking."""
+        if for_update not in (False, True, "nowait", "skip_locked"):
+            raise ValueError(
+                "for_update must be True, False, 'nowait' or 'skip_locked', "
+                f"got {for_update!r}"
+            )
+        if not for_update:
+            return ""
+        if select_related:
+            raise ValueError("for_update cannot be combined with select_related")
+        if dialect == "sqlite":
+            # SQLite has no row locks: a write transaction already holds the
+            # whole database, so plain locking is a no-op.
+            if for_update is not True:
+                raise QueryError(
+                    f"for_update={for_update!r} is not supported by SQLite"
+                )
+            return ""
+        if for_update == "nowait":
+            return " FOR UPDATE NOWAIT"
+        if for_update == "skip_locked":
+            return " FOR UPDATE SKIP LOCKED"
+        return " FOR UPDATE"
+
+    @classmethod
     async def get(
         cls,
         *,
         select_related: list[str] | None = None,
         defaults: dict[str, Any] | None = None,
+        for_update: bool | Literal["nowait", "skip_locked"] = False,
         **kwargs: Any,
     ) -> Self | None:
         """Get a single record by column values.
@@ -2644,6 +2778,13 @@ class AUniqORMBase(
             the filter kwargs merged with *defaults*.  Returns the new
             instance (get-or-create semantics).  The return value is never
             ``None`` when *defaults* is given.
+        for_update:
+            Lock the row with ``SELECT ... FOR UPDATE`` until the surrounding
+            transaction ends (PostgreSQL and MySQL; a no-op on SQLite).
+            ``"nowait"`` fails instead of waiting and ``"skip_locked"``
+            returns ``None`` for a row another transaction has locked.  Use it
+            inside ``async with await db.transaction():``, or the lock is
+            released immediately.  Cannot be combined with *select_related*.
         **kwargs:
             Filter conditions.
         """
@@ -2651,7 +2792,11 @@ class AUniqORMBase(
             raise RuntimeError("Model not bound to a database.")
 
         dialect = cls.__database__.protocol
-
+        if defaults is not None and for_update == "skip_locked":
+            raise ValueError(
+                "defaults cannot be combined with for_update='skip_locked'"
+            )
+        lock_sql = cls._for_update_sql(for_update, dialect, select_related)
         if select_related:
             conditions, values, _ = cls._build_conditions(kwargs, dialect)
             where_clause = " AND ".join(conditions)
@@ -2663,7 +2808,7 @@ class AUniqORMBase(
             return result
 
         sql, values = cls._get_sql(kwargs, dialect)
-        instance = await cls._fetch_instance(sql, values)
+        instance = await cls._fetch_instance(sql + lock_sql, values)
         if instance is not None:
             return instance
 
@@ -2700,6 +2845,7 @@ class AUniqORMBase(
         prefetch_related: list[str] | None = None,
         columns: list[str] | None = None,
         flat: bool = False,
+        for_update: bool | Literal["nowait", "skip_locked"] = False,
         **kwargs: Any,
     ) -> list[Self] | list[tuple[Any, ...]] | list[Any]:
         """Get multiple records by field values.
@@ -2729,6 +2875,13 @@ class AUniqORMBase(
         flat:
             Only valid with *columns* containing a single column.  Returns
             a flat list of values instead of 1-tuples.
+        for_update:
+            Lock the matched rows with ``SELECT ... FOR UPDATE`` until the
+            surrounding transaction ends (PostgreSQL and MySQL; a no-op on
+            SQLite).  ``"nowait"`` fails instead of waiting and
+            ``"skip_locked"`` leaves out rows another transaction has locked.
+            Use it inside ``async with await db.transaction():``.  Cannot be
+            combined with *select_related*.
         **kwargs:
             Equality filters, e.g. ``project_id=1``.
         """
@@ -2736,7 +2889,7 @@ class AUniqORMBase(
             raise RuntimeError("Model not bound to a database.")
 
         dialect = cls.__database__.protocol
-
+        lock_sql = cls._for_update_sql(for_update, dialect, select_related)
         if not args and not kwargs:
             where_clause = ""
             values: list[Any] = []
@@ -2772,6 +2925,7 @@ class AUniqORMBase(
             sql += f" LIMIT {int(limit)}"
         if offset is not None:
             sql += f" OFFSET {int(offset)}"
+        sql += lock_sql
 
         if columns:
             rows = await cls.__database__.fetch_all(sql, values)
@@ -2843,7 +2997,7 @@ class AUniqORMBase(
                     {
                         getattr(inst, fk_field)
                         for inst in instances
-                        if not isinstance(getattr(inst, fk_field), Column)
+                        if getattr(inst, fk_field) is not UNSET
                         and getattr(inst, fk_field) is not None
                     }
                 )
@@ -2877,7 +3031,7 @@ class AUniqORMBase(
                     {
                         getattr(inst, our_pk)
                         for inst in instances
-                        if not isinstance(getattr(inst, our_pk), Column)
+                        if getattr(inst, our_pk) is not UNSET
                         and getattr(inst, our_pk) is not None
                     }
                 )

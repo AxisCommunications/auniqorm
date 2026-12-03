@@ -7,7 +7,7 @@
 """MySQL driver using aiomysql."""
 
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from auniqorm.drivers import BaseDriver
 from auniqorm.exceptions import QueryError
@@ -20,6 +20,15 @@ except ImportError:
     if TYPE_CHECKING:
         raise
     aiomysql = None
+
+
+class _Result(NamedTuple):
+    lastrowid: int | None
+    rowcount: int
+
+
+# MySQL's CLIENT_FOUND_ROWS capability flag (pymysql.constants.CLIENT.FOUND_ROWS).
+_CLIENT_FOUND_ROWS = 1 << 1
 
 
 class MySQLDriver(BaseDriver):
@@ -81,16 +90,23 @@ class MySQLDriver(BaseDriver):
         if isinstance(autocommit, str):
             autocommit = autocommit.strip().lower() in {"1", "true", "yes", "on"}
         self._autocommit = bool(autocommit)
+        # Count a row as matched even when the UPDATE leaves its values
+        # unchanged, so a zero count reliably means "no such row".
+        client_flag = (
+            int(self._options.get("client_flag", conn_params.pop("client_flag", 0)))
+            | _CLIENT_FOUND_ROWS
+        )
 
         self._pool = await aiomysql.create_pool(
             minsize=minsize,
             maxsize=maxsize,
             autocommit=self._autocommit,
+            client_flag=client_flag,
             **conn_params,
             **{
                 k: v
                 for k, v in self._options.items()
-                if k not in ("min_size", "max_size", "autocommit")
+                if k not in ("min_size", "max_size", "autocommit", "client_flag")
             },
         )
 
@@ -102,6 +118,14 @@ class MySQLDriver(BaseDriver):
             self._pool = None
 
     async def execute(self, query: str, values: list[Any] | None = None) -> Any:
+        return (await self._execute(query, values)).lastrowid
+
+    async def execute_rowcount(
+        self, query: str, values: list[Any] | None = None
+    ) -> int:
+        return (await self._execute(query, values)).rowcount
+
+    async def _execute(self, query: str, values: list[Any] | None) -> _Result:
         if self._pool is None:
             raise QueryError("Not connected")
 
@@ -112,14 +136,14 @@ class MySQLDriver(BaseDriver):
                     await cursor.execute(query, values or ())
                     if not scope.depth and not self._autocommit:
                         await scope.conn.commit()
-                    return cursor.lastrowid
+                    return _Result(cursor.lastrowid, cursor.rowcount)
             else:
                 async with self._pool.acquire() as conn:
                     async with conn.cursor() as cursor:
                         await cursor.execute(query, values or ())
                         if not self._autocommit:
                             await conn.commit()
-                        return cursor.lastrowid
+                        return _Result(cursor.lastrowid, cursor.rowcount)
         except Exception as e:
             raise QueryError(f"Execute failed: {e}") from e
 

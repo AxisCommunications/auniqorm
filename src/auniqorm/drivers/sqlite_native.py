@@ -106,6 +106,14 @@ class SQLiteNativeDriver(BaseDriver):
     async def execute(self, query: str, values: list[Any] | None = None) -> Any:
         return await self._run("Execute", lambda e: e.execute(query, values))
 
+    async def execute_rowcount(
+        self, query: str, values: list[Any] | None = None
+    ) -> int:
+        return cast(
+            "int",
+            await self._run("Execute", lambda e: e.execute_count(query, values)),
+        )
+
     async def execute_many(self, query: str, values_list: list[list[Any]]) -> None:
         await self._run(
             "Execute many", lambda e: [e.execute(query, list(v)) for v in values_list]

@@ -8,7 +8,7 @@
 
 import pytest
 
-from auniqorm import AUniqORMBase, Column, PrimaryKey, RawSQL
+from auniqorm import AUniqORMBase, Column, F, PrimaryKey, RawSQL
 
 # ── sync() ───────────────────────────────────────────────────────────────────
 
@@ -286,3 +286,85 @@ class TestFilterColumns:
 
         results = await Num.filter(columns=["val"], flat=True, order_by="val", limit=3)
         assert results == [0, 1, 2]
+
+
+# ── optimistic locking: update_where() count and update_if() ────────────────
+
+
+class TestOptimisticLocking:
+    async def _invoice(self, db):
+        class Invoice(AUniqORMBase, table="locked_invoices"):
+            id: int = PrimaryKey()
+            status: str = "draft"
+            note: str | None = None
+            version: int = 0
+
+        await Invoice.create_table()
+        return Invoice
+
+    async def test_update_where_returns_matched_count(self, db):
+        invoice = await self._invoice(db)
+        for _ in range(3):
+            await invoice().insert()
+
+        assert await invoice.update_where({"status": "x"}, version=0) == 3
+        assert await invoice.update_where({"status": "y"}, version=9) == 0
+        # A row counts as matched even if the update changes nothing.
+        assert await invoice.update_where({"status": "x"}, id=1) == 1
+        assert await invoice.update_where({"status": "z"}, id__in=[1, 2]) == 2
+
+    async def test_update_if_applies_when_the_expectation_holds(self, db):
+        invoice = await self._invoice(db)
+        row = await invoice().insert()
+
+        assert await row.update_if(
+            {"version": 0}, status="issued", version=F("version") + 1
+        )
+
+        assert (row.status, row.version) == ("issued", 1)
+        stored = await invoice.get(id=row.id)
+        assert (stored.status, stored.version) == ("issued", 1)
+
+    async def test_update_if_rejects_a_stale_version_and_keeps_the_instance(self, db):
+        invoice = await self._invoice(db)
+        row = await invoice().insert()
+        await invoice.update_where({"version": 5}, id=row.id)
+
+        assert not await row.update_if({"version": 0}, status="issued")
+
+        assert row.status == "draft"
+        assert (await invoice.get(id=row.id)).status == "draft"
+
+    async def test_update_if_matches_null_and_lookups(self, db):
+        invoice = await self._invoice(db)
+        row = await invoice().insert()
+
+        assert await row.update_if({"note": None}, note="set")
+        assert not await row.update_if({"note": None}, note="again")
+        assert await row.update_if({"version__gte": 0}, status="late")
+        assert (await invoice.get(id=row.id)).note == "set"
+
+    async def test_update_if_accepts_a_column_named_expected(self, db):
+        class Rule(AUniqORMBase, table="locked_rules"):
+            id: int = PrimaryKey()
+            expected: int = 0
+
+        await Rule.create_table()
+        rule = await Rule().insert()
+
+        assert await rule.update_if({"expected": 0}, expected=4)
+        assert rule.expected == 4
+
+    async def test_update_if_requires_an_expectation(self, db):
+        invoice = await self._invoice(db)
+        row = await invoice().insert()
+
+        with pytest.raises(ValueError, match="at least one expected value"):
+            await row.update_if({}, status="x")
+
+    async def test_update_if_rejects_unknown_columns(self, db):
+        invoice = await self._invoice(db)
+        row = await invoice().insert()
+
+        with pytest.raises(ValueError, match="not a field"):
+            await row.update_if({"nope": 1}, status="x")

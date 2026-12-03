@@ -679,7 +679,7 @@ class TestMySQLDDLPaths:
 
         FakeModel.__table_name__ = "things"
         FakeModel.__annotations__ = {"id": int, "name": str}
-        FakeModel.__struct_defaults__ = [PrimaryKey(), Column(nullable=False)]
+        FakeModel.__column_meta__ = [PrimaryKey(), Column(nullable=False)]
         FakeModel.__struct_fields__ = ("id", "name")
 
         ddl = DDLGenerator("mysql")
@@ -733,8 +733,8 @@ class TestMetaclassValidation:
             required: int
             optional: str | None
 
-        req_meta = AutoCol.__struct_defaults__[1]
-        opt_meta = AutoCol.__struct_defaults__[2]
+        req_meta = AutoCol.__column_meta__[1]
+        opt_meta = AutoCol.__column_meta__[2]
         assert isinstance(req_meta, Column)
         assert req_meta.nullable is False
         assert isinstance(opt_meta, Column)
@@ -752,7 +752,7 @@ class TestMetaclassValidation:
             id: int = PrimaryKey()
             tags: list = list
 
-        meta = WithFactory.__struct_defaults__[1]
+        meta = WithFactory.__column_meta__[1]
         assert isinstance(meta, Column)
         assert meta.default_factory is list
 
@@ -763,7 +763,7 @@ class TestMetaclassValidation:
             id: int = PrimaryKey()
             items: list = fn
 
-        meta = WithLambda.__struct_defaults__[1]
+        meta = WithLambda.__column_meta__[1]
         assert isinstance(meta, Column)
         assert meta.default_factory is fn
 
@@ -772,7 +772,7 @@ class TestMetaclassValidation:
             id: int = PrimaryKey()
             status: str = "active"
 
-        meta = WithStr.__struct_defaults__[1]
+        meta = WithStr.__column_meta__[1]
         assert isinstance(meta, Column)
         assert meta.default == "active"
 
@@ -781,7 +781,7 @@ class TestMetaclassValidation:
             id: int = PrimaryKey()
             count: int = 0
 
-        meta = WithInt.__struct_defaults__[1]
+        meta = WithInt.__column_meta__[1]
         assert isinstance(meta, Column)
         assert meta.default == 0
 
@@ -823,7 +823,7 @@ class TestDDLEdgeCases:
 
         FakeModel.__table_name__ = table_name
         FakeModel.__annotations__ = annotations
-        FakeModel.__struct_defaults__ = defaults
+        FakeModel.__column_meta__ = defaults
         FakeModel.__struct_fields__ = tuple(annotations.keys())
         return FakeModel
 
@@ -1094,6 +1094,7 @@ class TestPostgresqlPaths:
         db = MagicMock()
         type(db).protocol = PropertyMock(return_value="postgresql")
         db.execute = AsyncMock(return_value=None)
+        db.execute_rowcount = AsyncMock(return_value=1)
         db.fetch_one = AsyncMock(return_value={"id": 1, "name": "test", "score": 0})
         db.fetch_all = AsyncMock(return_value=[{"id": 1, "name": "test", "score": 0}])
         db.fetch_val = AsyncMock(return_value=1)
@@ -1189,14 +1190,14 @@ class TestPostgresqlPaths:
     async def test_update_where_pg(self, pg_db):
         model = self._model(pg_db)
         await model.update_where({"score": 99}, name="alice")
-        call_sql = pg_db.execute.call_args[0][0]
+        call_sql = pg_db.execute_rowcount.call_args[0][0]
         assert "SET score = $1" in call_sql
         assert "WHERE name = $2" in call_sql
 
     async def test_update_where_pg_rawsql(self, pg_db):
         model = self._model(pg_db)
         await model.update_where({"score": RawSQL("score + 1")}, name="bob")
-        call_sql = pg_db.execute.call_args[0][0]
+        call_sql = pg_db.execute_rowcount.call_args[0][0]
         assert "score = score + 1" in call_sql
         assert "WHERE name = $1" in call_sql
 
@@ -1574,3 +1575,81 @@ class TestWritebackValidatesAnnotation:
         p = Post()
         await p.insert()
         assert p.tags == [1, 2, 3]
+
+
+# ---------------------------------------------------------------------------
+# SELECT ... FOR UPDATE
+# ---------------------------------------------------------------------------
+
+
+class TestForUpdate:
+    @pytest.fixture(params=["postgresql", "mysql", "sqlite"])
+    def dialect_db(self, request, monkeypatch):
+        from unittest.mock import AsyncMock, MagicMock, PropertyMock
+
+        db = MagicMock()
+        type(db).protocol = PropertyMock(return_value=request.param)
+        db.fetch_one = AsyncMock(return_value={"id": 1, "name": "x"})
+        db.fetch_all = AsyncMock(return_value=[{"id": 1, "name": "x"}])
+        monkeypatch.setattr(ModelRegistry, "get_database", classmethod(lambda cls: db))
+        return db
+
+    def _model(self):
+        class Locked(AUniqORMBase, table="lockeds"):
+            id: int = PrimaryKey()
+            name: str = Column(nullable=False)
+
+        return Locked
+
+    def _expected(self, dialect, clause):
+        return "" if dialect == "sqlite" else clause
+
+    async def test_get_locks_the_row(self, dialect_db):
+        await self._model().get(id=1, for_update=True)
+
+        sql = dialect_db.fetch_one.call_args[0][0]
+        want = self._expected(dialect_db.protocol, " FOR UPDATE")
+        assert sql.endswith(f" LIMIT 1{want}")
+
+    async def test_get_without_for_update_is_unchanged(self, dialect_db):
+        await self._model().get(id=1)
+
+        assert "FOR UPDATE" not in dialect_db.fetch_one.call_args[0][0]
+
+    async def test_filter_locks_after_order_and_limit(self, dialect_db):
+        await self._model().filter(name="x", order_by="id", limit=2, for_update=True)
+
+        sql = dialect_db.fetch_all.call_args[0][0]
+        want = self._expected(dialect_db.protocol, " FOR UPDATE")
+        assert sql.endswith(f"ORDER BY id ASC LIMIT 2{want}")
+
+    @pytest.mark.parametrize(
+        ("mode", "clause"),
+        [("nowait", " FOR UPDATE NOWAIT"), ("skip_locked", " FOR UPDATE SKIP LOCKED")],
+    )
+    async def test_lock_modes(self, dialect_db, mode, clause):
+        model = self._model()
+        if dialect_db.protocol == "sqlite":
+            from auniqorm.exceptions import QueryError
+
+            with pytest.raises(QueryError, match="not supported by SQLite"):
+                await model.filter(for_update=mode)
+            return
+
+        await model.filter(for_update=mode)
+
+        assert dialect_db.fetch_all.call_args[0][0].endswith(clause)
+
+    async def test_invalid_mode_is_rejected(self, dialect_db):
+        with pytest.raises(ValueError, match="for_update must be"):
+            await self._model().filter(for_update="wait")
+
+    async def test_cannot_combine_with_select_related(self, dialect_db):
+        with pytest.raises(ValueError, match="select_related"):
+            await self._model().get(id=1, for_update=True, select_related=["x"])
+
+    async def test_get_or_create_cannot_skip_locked_rows(self, dialect_db):
+        with pytest.raises(ValueError, match="skip_locked"):
+            await self._model().get(
+                id=1, for_update="skip_locked", defaults={"name": "x"}
+            )

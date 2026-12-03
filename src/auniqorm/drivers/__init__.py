@@ -96,6 +96,17 @@ class BaseDriver(ABC):
         """
         ...
 
+    async def execute_rowcount(
+        self, query: str, values: list[Any] | None = None
+    ) -> int:
+        """Execute a write and return the number of rows it matched.
+
+        Drivers that can report affected rows override this.  The default runs
+        the statement and returns ``-1`` (unknown).
+        """
+        await self.execute(query, values)
+        return -1
+
     @abstractmethod
     async def execute_many(self, query: str, values_list: list[list[Any]]) -> None:
         """Execute a query multiple times with different parameters.

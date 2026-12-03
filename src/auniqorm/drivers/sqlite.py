@@ -9,7 +9,7 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from auniqorm._files import create_private_file
 from auniqorm.drivers import BaseDriver
@@ -23,6 +23,11 @@ except ImportError:
     if TYPE_CHECKING:
         raise
     aiosqlite = None
+
+
+class _Result(NamedTuple):
+    lastrowid: int | None
+    rowcount: int
 
 
 class SQLiteDriver(BaseDriver):
@@ -109,6 +114,14 @@ class SQLiteDriver(BaseDriver):
         return self._db
 
     async def execute(self, query: str, values: list[Any] | None = None) -> Any:
+        return (await self._execute(query, values)).lastrowid
+
+    async def execute_rowcount(
+        self, query: str, values: list[Any] | None = None
+    ) -> int:
+        return (await self._execute(query, values)).rowcount
+
+    async def _execute(self, query: str, values: list[Any] | None) -> _Result:
         db = self._open_db()
         owned, lock = self._lock()
         try:
@@ -116,7 +129,7 @@ class SQLiteDriver(BaseDriver):
                 cursor = await db.execute(query, values or [])
                 if not owned:
                     await db.commit()
-                return cursor.lastrowid
+                return _Result(cursor.lastrowid, cursor.rowcount)
         except Exception as e:
             raise QueryError(f"Execute failed: {e}") from e
 

@@ -136,6 +136,18 @@ class MySQLNativeDriver(BaseDriver):
         except Exception as e:
             raise QueryError(f"Execute failed: {e}") from e
 
+    async def execute_rowcount(
+        self, query: str, values: list[Any] | None = None
+    ) -> int:
+        if self._engine is None:
+            raise QueryError("Not connected")
+        try:
+            return cast(
+                "int", await self._active.execute_count(_translate(query), values)
+            )
+        except Exception as e:
+            raise QueryError(f"Execute failed: {e}") from e
+
     async def execute_many(self, query: str, values_list: list[list[Any]]) -> None:
         if self._engine is None:
             raise QueryError("Not connected")

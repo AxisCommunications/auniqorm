@@ -85,6 +85,19 @@ class PostgresAsyncpgDriver(BaseDriver):
             self._pool = None
 
     async def execute(self, query: str, values: list[Any] | None = None) -> Any:
+        return await self._execute(query, values)
+
+    async def execute_rowcount(
+        self, query: str, values: list[Any] | None = None
+    ) -> int:
+        # asyncpg returns the command tag, e.g. "UPDATE 3" or "INSERT 0 1".
+        status = await self._execute(query, values)
+        try:
+            return int(str(status).rsplit(" ", 1)[-1])
+        except ValueError:
+            return -1
+
+    async def _execute(self, query: str, values: list[Any] | None) -> Any:
         scope = self._scope()
         if scope is not None:
             conn = scope.conn
