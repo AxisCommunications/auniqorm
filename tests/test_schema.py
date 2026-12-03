@@ -87,7 +87,7 @@ class TestDDLGenerator:
 
         FakeModel.__table_name__ = table_name
         FakeModel.__annotations__ = annotations
-        FakeModel.__struct_defaults__ = defaults
+        FakeModel.__column_meta__ = defaults
         FakeModel.__struct_fields__ = tuple(annotations.keys())
         return FakeModel
 

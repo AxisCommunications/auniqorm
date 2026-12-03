@@ -95,7 +95,7 @@ class TestStringDefaultsStayLiterals:
             id: int = PrimaryKey()
             label: str = "'x'); DROP TABLE secrets;--()"
 
-        meta = Note.__struct_defaults__[1]
+        meta = Note.__column_meta__[1]
         assert isinstance(meta, Column)
         assert meta.server_default is None
         assert meta.default == "'x'); DROP TABLE secrets;--()"

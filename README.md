@@ -101,6 +101,31 @@ async with Database("postgresql://user:pass@localhost/mydb") as db:
 
 Install the matching database extra before connecting to a database server.
 
+### Defaults and tables
+
+A field's default is its value on a fresh instance, so `User(name="Alice")` has
+`note is None`, `count == 0`, and an empty list for a `list` default, and each
+instance gets its own copy of a mutable default. Only values the database
+fills in are left out: an auto-increment key, a `server_default`, or a required
+column you did not set. Those hold `msgspec.UNSET` until `insert()` returns, and
+msgspec leaves them out when encoding. Column metadata is available as
+`Model.__columns__` (by name) and `Model.__column_meta__` (in field order).
+
+`async with Database(url)` creates any missing tables for the models you have
+defined. For a database whose schema is managed elsewhere, such as migrations,
+pass `models=False` to skip both that and the model binding, and call
+`ModelRegistry.bind(db)` yourself when you want the model API on that connection:
+
+```python
+from auniqorm import ModelRegistry
+
+async with Database(url, models=False) as db:
+    rows = await db.fetch_all("SELECT * FROM users")
+    ModelRegistry.bind(db)  # optional: enables User.get(), User.filter(), ...
+```
+
+`await db.connect()` on its own never creates tables.
+
 ## Synchronous usage
 
 aUniqORM is async-first, but non-async code can use the same models and
@@ -215,6 +240,49 @@ await comment.update(resolved=RawSQL("NOT resolved"))
 ```
 
 The instance is automatically re-fetched to sync local state for `RawSQL` fields.
+
+### Optimistic locking
+
+`update_where` returns the number of rows it matched, and `update_if` applies an
+update only if the row still holds the values you expect. Both detect a
+concurrent change in a single `UPDATE`, without holding a lock:
+
+```python
+from auniqorm import F
+
+if not await invoice.update_if(
+    {"version": request.version},      # primary key AND these columns must match
+    status="issued",
+    version=F("version") + 1,
+):
+    raise Conflict("Invoice changed; reload and try again")
+
+matched = await Invoice.update_where({"status": "void"}, id=7, version=3)
+```
+
+`update_if` returns `False`, leaving the instance untouched, when the row no
+longer matches. A `None` expectation matches `NULL`, and keys accept the usual
+lookups such as `version__gte`. MySQL counts a row as matched even when the
+update does not change it, so `0` always means no such row. A custom driver that
+cannot report affected rows makes `update_where` return `-1` and `update_if`
+raise `QueryError`.
+
+### Row locks
+
+Pass `for_update` to `get` or `filter` to lock the rows with
+`SELECT ... FOR UPDATE` until the surrounding transaction ends:
+
+```python
+async with await db.transaction():
+    invoice = await Invoice.get(id=7, for_update=True)
+    queued = await Job.filter(status="queued", limit=10, for_update="skip_locked")
+```
+
+`for_update="nowait"` raises instead of waiting for a locked row, and
+`"skip_locked"` leaves locked rows out. This works on PostgreSQL and MySQL. SQLite
+has no row locks and ignores `for_update=True`, because a write transaction already
+holds the whole database; it rejects the other two modes. A lock lasts only as long
+as its transaction, and `for_update` cannot be combined with `select_related`.
 
 ### Portable raw SQL placeholders
 

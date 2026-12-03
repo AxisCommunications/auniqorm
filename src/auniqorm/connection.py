@@ -211,6 +211,23 @@ class Database:
         query, values = self._prep(query, values, paramstyle)
         return await self._driver.execute(query, values)
 
+    async def execute_rowcount(
+        self,
+        query: str,
+        values: Sequence[Any] | Mapping[str, Any] | None = None,
+        *,
+        paramstyle: str | None = None,
+    ) -> int:
+        """Execute a write and return the number of rows it matched.
+
+        MySQL counts a row as matched even when the statement leaves its values
+        unchanged.  Returns ``-1`` for a driver that cannot report it.
+        """
+        if self._driver is None:
+            raise ConnectionError("Not connected to database")
+        query, values = self._prep(query, values, paramstyle)
+        return await self._driver.execute_rowcount(query, values)
+
     async def execute_many(
         self,
         query: str,

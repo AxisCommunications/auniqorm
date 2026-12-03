@@ -155,7 +155,7 @@ class DDLGenerator:
         # 'from __future__ import annotations'.
         resolved_hints = get_type_hints(model)
 
-        for column_name, column_meta in zip(resolved_hints, model.__struct_defaults__):
+        for column_name, column_meta in zip(resolved_hints, model.__column_meta__):
             column_type = resolved_hints[column_name]
             col_def = self._column_definition(column_name, column_type, column_meta)
             columns.append(col_def)
@@ -502,8 +502,7 @@ class SchemaDiff:
 
             # Columns to add
             for col_name in sorted(model_fields - live_field_names):
-                meta_map = dict(zip(model.__struct_fields__, model.__struct_defaults__))
-                col_meta = meta_map.get(col_name, Column())
+                col_meta = model.__columns__.get(col_name, Column())
                 py_type = hints[col_name]
                 sql = self._ddl.alter_add_column(
                     table_name,
@@ -532,8 +531,7 @@ class SchemaDiff:
 
             # Type changes (best-effort comparison)
             for col_name in sorted(model_fields & live_field_names):
-                meta_map = dict(zip(model.__struct_fields__, model.__struct_defaults__))
-                col_meta = meta_map.get(col_name)
+                col_meta = model.__columns__.get(col_name)
                 py_type = hints[col_name]
                 expected_type = python_to_db_type(py_type, col_meta, self._dialect)
                 live_type = live_cols[col_name]["type"]

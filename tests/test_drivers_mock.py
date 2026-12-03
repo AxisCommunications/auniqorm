@@ -237,6 +237,16 @@ class TestPostgresDriver:
         await driver.execute("CREATE TABLE t (id INT)")
         driver._mock_conn.execute.assert_awaited_once_with("CREATE TABLE t (id INT)")
 
+    @pytest.mark.parametrize(
+        ("status", "expected"),
+        [("UPDATE 3", 3), ("UPDATE 0", 0), ("INSERT 0 1", 1), ("CREATE TABLE", -1)],
+    )
+    async def test_execute_rowcount_parses_the_command_tag(
+        self, driver, status, expected
+    ):
+        driver._mock_conn.execute.return_value = status
+        assert await driver.execute_rowcount("UPDATE t SET a = $1", [1]) == expected
+
     # -- execute_many --
 
     async def test_execute_many(self, driver):
@@ -546,6 +556,10 @@ class TestMySQLDriver:
     async def test_execute(self, driver):
         result = await driver.execute("INSERT INTO t VALUES (%s)", [1])
         assert result == 1  # lastrowid
+
+    async def test_execute_rowcount(self, driver, mysql_cursor):
+        mysql_cursor.rowcount = 4
+        assert await driver.execute_rowcount("UPDATE t SET a = %s", [1]) == 4
 
     # -- execute_many --
 
@@ -952,6 +966,27 @@ class TestMySQLConnect:
         kwargs = mock_aiomysql.create_pool.await_args.kwargs
         assert kwargs["autocommit"] is expected
         assert d._autocommit is expected
+
+    @pytest.mark.parametrize(
+        ("url", "options", "flag"),
+        [
+            ("mysql://localhost/db", {}, 2),
+            ("mysql://localhost/db?client_flag=4", {}, 6),
+            ("mysql://localhost/db", {"client_flag": 8}, 10),
+        ],
+    )
+    async def test_pool_counts_matched_rows(self, url, options, flag):
+        from auniqorm.drivers import mysql as mysql_mod
+
+        mock_aiomysql = MagicMock()
+        mock_aiomysql.create_pool = AsyncMock(return_value=AsyncMock())
+        orig = mysql_mod.aiomysql
+        mysql_mod.aiomysql = mock_aiomysql
+        try:
+            await mysql_mod.MySQLDriver(url, **options).connect()
+        finally:
+            mysql_mod.aiomysql = orig
+        assert mock_aiomysql.create_pool.await_args.kwargs["client_flag"] == flag
 
     @pytest.mark.parametrize("autocommit", [True, False])
     async def test_pooled_writes_commit_only_without_autocommit(

@@ -198,6 +198,8 @@ fn is_text_statement(sql: &str) -> bool {
 enum Fetch {
     /// The last insert id.
     Execute,
+    /// The number of rows matched (`CLIENT_FOUND_ROWS`) or affected.
+    ExecuteCount,
     All,
     One,
     AllMsgpack,
@@ -206,6 +208,7 @@ enum Fetch {
 
 enum Output {
     Id(i64),
+    Count(i64),
     Rows(Vec<Row>),
     Row(Option<Row>),
 }
@@ -222,13 +225,17 @@ async fn run(
     fetch: Fetch,
 ) -> PyResult<Output> {
     Ok(match fetch {
-        Fetch::Execute => {
+        Fetch::Execute | Fetch::ExecuteCount => {
             if is_prepared(sql, &params) {
                 conn.exec_drop(sql, params).await.map_err(err)?;
             } else {
                 conn.query_drop(sql).await.map_err(err)?;
             }
-            Output::Id(conn.last_insert_id().unwrap_or(0) as i64)
+            if matches!(fetch, Fetch::ExecuteCount) {
+                Output::Count(conn.affected_rows() as i64)
+            } else {
+                Output::Id(conn.last_insert_id().unwrap_or(0) as i64)
+            }
         }
         Fetch::All | Fetch::AllMsgpack => Output::Rows(conn.exec(sql, params).await.map_err(err)?),
         Fetch::One | Fetch::OneMsgpack => {
@@ -255,7 +262,7 @@ fn into_py(output: Output, fetch: Fetch) -> PyResult<Py<PyAny>> {
         (Output::Row(Some(row)), Fetch::OneMsgpack) => msgpack(&[row], true),
         (output, _) => Python::attach(|py| {
             Ok(match output {
-                Output::Id(id) => id.into_pyobject(py)?.into_any().unbind(),
+                Output::Id(n) | Output::Count(n) => n.into_pyobject(py)?.into_any().unbind(),
                 Output::Row(None) => py.None(),
                 Output::Row(Some(row)) => row_dict(py, &row, &keys(py, &row))?.into_any().unbind(),
                 Output::Rows(rows) => {
@@ -468,6 +475,10 @@ impl MySqlEngine {
         self.query(py, sql, params, Fetch::Execute)
     }
 
+    fn execute_count<'py>(&self, py: Python<'py>, sql: String, params: Arg<'py>) -> Fut<'py> {
+        self.query(py, sql, params, Fetch::ExecuteCount)
+    }
+
     fn fetch_all<'py>(&self, py: Python<'py>, sql: String, params: Arg<'py>) -> Fut<'py> {
         self.query(py, sql, params, Fetch::All)
     }
@@ -584,6 +595,10 @@ impl MySqlTransaction {
         self.query(py, &sql, Some(params), Fetch::Execute)
     }
 
+    fn execute_count<'py>(&self, py: Python<'py>, sql: String, params: Arg<'py>) -> Fut<'py> {
+        self.query(py, &sql, Some(params), Fetch::ExecuteCount)
+    }
+
     fn fetch_all<'py>(&self, py: Python<'py>, sql: String, params: Arg<'py>) -> Fut<'py> {
         self.query(py, &sql, Some(params), Fetch::All)
     }
@@ -645,6 +660,15 @@ impl MySqlTransaction {
 }
 
 // ── Connecting ──────────────────────────────────────────────────────────────
+
+/// Whether the URL's query string explicitly sets `client_found_rows`.
+fn url_sets_found_rows(url: &str) -> bool {
+    url.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|kv| kv.split('=').next() == Some("client_found_rows"))
+    })
+}
 
 /// TLS options for an ssl mode (`None` for `disabled`).
 fn ssl_opts(mode: &str) -> PyResult<Option<SslOpts>> {
@@ -715,7 +739,11 @@ pub fn connect_mysql(
         if let Some(constraints) = constraints {
             pool_opts = pool_opts.with_constraints(constraints);
         }
-        let mut builder = OptsBuilder::from_opts(opts).pool_opts(pool_opts);
+        // Report matched (not just changed) rows, unless the URL sets it.
+        let found_rows = opts.client_found_rows() || !url_sets_found_rows(&url);
+        let mut builder = OptsBuilder::from_opts(opts)
+            .pool_opts(pool_opts)
+            .client_found_rows(found_rows);
         if let Some(tls) = tls {
             builder = builder.ssl_opts(tls);
         }

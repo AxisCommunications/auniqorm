@@ -28,8 +28,9 @@ aggregation pipelines.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+
+import msgspec
 
 from auniqorm.exceptions import BulkWriteError
 
@@ -263,8 +264,7 @@ class DeleteMany(DeleteOne):
     _limit = 0
 
 
-@dataclass(frozen=True, slots=True)
-class BulkWriteResult:
+class BulkWriteResult(msgspec.Struct, frozen=True):
     """Counts from :meth:`Collection.bulk_write`.
 
     ``upserted_ids`` maps request indexes to the ``_id`` of upserted documents.
@@ -275,7 +275,7 @@ class BulkWriteResult:
     modified_count: int = 0
     deleted_count: int = 0
     upserted_count: int = 0
-    upserted_ids: dict[int, Any] = field(default_factory=dict)
+    upserted_ids: dict[int, Any] = msgspec.field(default_factory=dict)
 
     @classmethod
     def _from_details(cls, details: Mapping[str, Any]) -> BulkWriteResult:

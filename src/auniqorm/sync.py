@@ -392,6 +392,13 @@ class SyncDatabase:
             self._db.execute(query, values, paramstyle=paramstyle)
         )
 
+    def execute_rowcount(
+        self, query: str, values: Any = None, *, paramstyle: str | None = None
+    ) -> int:
+        return _SyncRunner.get().run(
+            self._db.execute_rowcount(query, values, paramstyle=paramstyle)
+        )
+
     def execute_many(
         self, query: str, values_list: Any, *, paramstyle: str | None = None
     ) -> None:

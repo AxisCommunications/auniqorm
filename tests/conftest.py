@@ -96,6 +96,12 @@ class DialectDriver(BaseDriver):
         q, v = self._translate(query, values)
         return await self._real.execute(q, v)
 
+    async def execute_rowcount(
+        self, query: str, values: list[Any] | None = None
+    ) -> int:
+        q, v = self._translate(query, values)
+        return await self._real.execute_rowcount(q, v)
+
     async def execute_many(self, query: str, values_list: list[list[Any]]) -> None:
         q, _ = self._translate(query, None)
         return await self._real.execute_many(q, values_list)

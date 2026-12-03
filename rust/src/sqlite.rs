@@ -213,6 +213,25 @@ impl SqliteEngine {
         })
     }
 
+    /// Execute a statement, returning the number of affected rows.
+    fn execute_count(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        params: Bound<'_, PyAny>,
+    ) -> PyResult<i64> {
+        let values = extract_params(&params)?;
+        let conn = self.conn.clone();
+        py.detach(move || {
+            let guard = conn.lock().map_err(|_| err("sqlite connection poisoned"))?;
+            let mut stmt = guard.prepare_cached(&sql).map_err(err)?;
+            let n = stmt
+                .execute(rusqlite::params_from_iter(values.iter()))
+                .map_err(err)?;
+            Ok(n as i64)
+        })
+    }
+
     fn fetch_all(
         &self,
         py: Python<'_>,
