@@ -427,7 +427,7 @@ class ManyToMany:
         for name, meta in zip(
             source_model.__struct_fields__, source_model.__column_meta__
         ):
-            if meta is not None and meta.primary_key:
+            if meta.primary_key:
                 src_pk = name
                 break
         if src_pk is None:
@@ -472,7 +472,7 @@ class ManyToMany:
         for name, meta in zip(
             target_model.__struct_fields__, target_model.__column_meta__
         ):
-            if meta is not None and meta.primary_key:
+            if meta.primary_key:
                 tgt_pk = name
                 break
         if tgt_pk is None:
@@ -523,7 +523,7 @@ class ManyToManyManager:
         for name, meta in zip(
             target_model.__struct_fields__, target_model.__column_meta__
         ):
-            if meta is not None and meta.primary_key:
+            if meta.primary_key:
                 tgt_pk = name
                 break
         if tgt_pk is None:
@@ -640,7 +640,7 @@ class ManyToManyManager:
         for name, meta in zip(
             source_model.__struct_fields__, source_model.__column_meta__
         ):
-            if meta is not None and meta.primary_key:
+            if meta.primary_key:
                 val = getattr(self._instance, name)
                 if val is None or val is UNSET:
                     raise ValueError("Source instance has no PK value")
@@ -652,7 +652,7 @@ class ManyToManyManager:
         for name, meta in zip(
             target_model.__struct_fields__, target_model.__column_meta__
         ):
-            if meta is not None and meta.primary_key:
+            if meta.primary_key:
                 return name
         raise ValueError("Target model has no primary key")
 
@@ -1052,7 +1052,7 @@ class AUniqORMBase(
         for (field, annotation), meta in zip(annotations.items(), self.__column_meta__):
             value = getattr(self, field)
             if self.__struct_config__.repr_omit_defaults and (
-                value is UNSET or (meta is not None and value == _default_value(meta))
+                value is UNSET or value == _default_value(meta)
             ):
                 continue
 
@@ -1518,7 +1518,7 @@ class AUniqORMBase(
         # Find primary key field
         pk_field: str | None = None
         for name, meta in zip(cls.__struct_fields__, cls.__column_meta__):
-            if meta is not None and meta.primary_key:
+            if meta.primary_key:
                 pk_field = name
                 break
 
@@ -2038,7 +2038,7 @@ class AUniqORMBase(
         pk_field = None
         pk_value = None
         for name, meta in zip(self.__struct_fields__, self.__column_meta__):
-            if meta is not None and meta.primary_key:
+            if meta.primary_key:
                 pk_field = name
                 pk_value = getattr(self, name)
                 break
@@ -2140,7 +2140,7 @@ class AUniqORMBase(
         pk_field: str | None = None
         pk_value: Any = None
         for name, meta in zip(self.__struct_fields__, self.__column_meta__):
-            if meta is not None and meta.primary_key:
+            if meta.primary_key:
                 pk_field = name
                 raw = getattr(self, name)
                 if raw is not UNSET:
@@ -2166,7 +2166,7 @@ class AUniqORMBase(
         idx = 1
 
         for field_name, meta in zip(self.__struct_fields__, self.__column_meta__):
-            if meta is not None and meta.primary_key:
+            if meta.primary_key:
                 continue
             value = getattr(self, field_name)
             if value is UNSET:
@@ -2208,7 +2208,7 @@ class AUniqORMBase(
         pk_field = None
         pk_value = None
         for name, meta in zip(self.__struct_fields__, self.__column_meta__):
-            if meta is not None and meta.primary_key:
+            if meta.primary_key:
                 pk_field = name
                 pk_value = getattr(self, name)
                 break
@@ -2621,7 +2621,7 @@ class AUniqORMBase(
 
         # Find the Column metadata for the FK field
         for field_name, meta in zip(cls.__struct_fields__, cls.__column_meta__):
-            if field_name == fk_field and meta is not None and meta.foreign_key:
+            if field_name == fk_field and meta.foreign_key:
                 # Parse "table.column" reference
                 ref_table, ref_col = meta.foreign_key.rsplit(".", 1)
                 target_model = ModelRegistry.get_model(ref_table)
@@ -2704,7 +2704,7 @@ class AUniqORMBase(
         # Find our PK field
         our_pk: str | None = None
         for field_name, meta in zip(cls.__struct_fields__, cls.__column_meta__):
-            if meta is not None and meta.primary_key:
+            if meta.primary_key:
                 our_pk = field_name
                 break
         if our_pk is None:
@@ -2719,7 +2719,7 @@ class AUniqORMBase(
         for field_name, meta in zip(
             target_model.__struct_fields__, target_model.__column_meta__
         ):
-            if meta is not None and meta.foreign_key:
+            if meta.foreign_key:
                 ref_table, _ = meta.foreign_key.rsplit(".", 1)
                 if ref_table == cls.__table_name__:
                     return target_model, field_name, our_pk
