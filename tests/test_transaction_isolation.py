@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from auniqorm import Database
+from auniqorm import Database, spool_export
 from auniqorm.exceptions import ConnectionError, QueryError
 from auniqorm.sync import SyncDatabase
 
@@ -371,6 +371,37 @@ async def test_sqlite_immediate_locks_other_connections(db) -> None:
         async with await other.transaction(mode="immediate"):
             assert other._driver.in_transaction
     finally:
+        await other.disconnect()
+
+
+async def test_spooled_export_keeps_a_consistent_snapshot(db) -> None:
+    database, table = db
+    other = Database(database._url, models=False)
+    await other.connect()
+    ready = asyncio.Event()
+
+    async def writer():
+        await ready.wait()
+        await _insert(other, table, 1, "other")
+
+    task = asyncio.create_task(writer())
+
+    async def produce():
+        yield str(await database.fetch_val(f"SELECT COUNT(*) FROM {table}")).encode()
+        ready.set()
+        await asyncio.wait_for(task, 5)
+        yield str(await database.fetch_val(f"SELECT COUNT(*) FROM {table}")).encode()
+
+    try:
+        spool = await spool_export(database, produce, max_bytes=2, timeout=10)
+        assert not database._driver.in_transaction
+        async with spool:
+            assert b"".join([chunk async for chunk in spool.iter_chunks()]) == b"00"
+        assert await database.fetch_val(f"SELECT COUNT(*) FROM {table}") == 1
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         await other.disconnect()
 
 

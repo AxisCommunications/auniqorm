@@ -23,7 +23,7 @@ import pytest
 
 auniqorm_native = pytest.importorskip("auniqorm_native")
 
-from auniqorm import Database, QueryError  # noqa: E402
+from auniqorm import Database, QueryError, spool_export  # noqa: E402
 from auniqorm.sync import SyncDatabase  # noqa: E402
 
 from ._services import MONGO_URL  # noqa: E402
@@ -116,6 +116,34 @@ async def test_transaction_options_use_pymongo_session(db) -> None:
         await items.insert_one({"_id": 1})
         assert await items.find_one({"_id": 1}) == {"_id": 1}
     assert await items.find_one({"_id": 1}) == {"_id": 1}
+
+
+async def test_spooled_export_uses_mongodb_snapshot(db) -> None:
+    items = db.collection("items")
+    ready = asyncio.Event()
+
+    async def writer():
+        await ready.wait()
+        await items.insert_one({"_id": 1})
+
+    task = asyncio.create_task(writer())
+
+    async def produce():
+        yield str(await items.count_documents()).encode()
+        ready.set()
+        await asyncio.wait_for(task, 5)
+        yield str(await items.count_documents()).encode()
+
+    try:
+        spool = await spool_export(db, produce, max_bytes=2, timeout=10)
+        assert not db._driver.in_transaction
+        async with spool:
+            assert b"".join([chunk async for chunk in spool.iter_chunks()]) == b"00"
+        assert await items.count_documents() == 1
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_engine_works_from_another_event_loop(db) -> None:

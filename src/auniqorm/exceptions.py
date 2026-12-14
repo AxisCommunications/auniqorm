@@ -35,6 +35,10 @@ class QueryError(AUniqORMError):
     """Raised when a query execution fails."""
 
 
+class ExportTooLargeError(AUniqORMError):
+    """Raised when an export exceeds its configured byte limit."""
+
+
 class BulkWriteError(QueryError):
     """Raised when a MongoDB bulk write reports write or write concern errors.
 
