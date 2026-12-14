@@ -272,15 +272,23 @@ def sync_model(model: type[AUniqORMBase]) -> _SyncModelProxy:
 class _SyncTransaction:
     """Blocking context manager wrapping an async ``Transaction``."""
 
-    __slots__ = ("_database", "_tx")
+    __slots__ = ("_database", "_isolation", "_readonly", "_tx")
 
-    def __init__(self, database: Database) -> None:
+    def __init__(
+        self, database: Database, *, isolation: str | None, readonly: bool | None
+    ) -> None:
         self._database = database
+        self._isolation = isolation
+        self._readonly = readonly
         self._tx: Any = None
 
     def __enter__(self) -> _SyncTransaction:
         runner = _SyncRunner.get()
-        self._tx = runner.run(self._database.transaction())
+        self._tx = runner.run(
+            self._database.transaction(
+                isolation=self._isolation, readonly=self._readonly
+            )
+        )
         runner.run(self._tx.__aenter__())
         return self
 
@@ -462,8 +470,10 @@ class SyncDatabase:
 
     # ── Transactions / pinned connections ──────────────────────────────────
 
-    def transaction(self) -> _SyncTransaction:
-        return _SyncTransaction(self._db)
+    def transaction(
+        self, *, isolation: str | None = None, readonly: bool | None = None
+    ) -> _SyncTransaction:
+        return _SyncTransaction(self._db, isolation=isolation, readonly=readonly)
 
     def connection(self) -> _SyncPinnedConnection:
         return _SyncPinnedConnection(self._db)

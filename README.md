@@ -191,6 +191,21 @@ separate web requests, each get their own transaction; statements from other
 tasks never run inside it, read its uncommitted changes, or commit or roll it
 back. With `SyncDatabase`, a transaction belongs to the thread that opened it.
 
+PostgreSQL and MySQL transactions also accept `isolation` and `readonly`:
+
+```python
+async with await db.transaction(isolation="repeatable_read", readonly=True):
+    rows = await db.fetch_all("SELECT * FROM accounts")
+```
+
+The synchronous API accepts the same keyword arguments. Isolation levels are
+`read_uncommitted`, `read_committed`, `repeatable_read`, and `serializable`;
+their actual semantics are defined by the database. `readonly=False` explicitly
+requests a read-write transaction. Omitted options use the database defaults.
+These options are not supported on SQLite or MongoDB and raise `QueryError`
+there. Nested transactions are savepoints and cannot set either option.
+Serializable transactions may need to be retried after serialization failures.
+
 - Tasks created inside a transaction that are still running after it ends get
   `QueryError` instead of reusing the released connection.
 - A transaction opened inside another one in the same task becomes a savepoint:

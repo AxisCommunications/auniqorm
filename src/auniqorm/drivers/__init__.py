@@ -170,6 +170,65 @@ class BaseDriver(ABC):
         """Begin a transaction."""
         ...
 
+    async def begin_with_options(
+        self, *, isolation: str | None, readonly: bool | None
+    ) -> None:
+        """Begin a transaction with explicitly requested backend options."""
+        raise QueryError(
+            f"{type(self).__name__} does not support transaction isolation or readonly"
+        )
+
+    async def _begin_sql_options(
+        self, *, isolation: str | None, readonly: bool | None, before_begin: bool
+    ) -> None:
+        levels = {
+            "read_uncommitted": "READ UNCOMMITTED",
+            "read_committed": "READ COMMITTED",
+            "repeatable_read": "REPEATABLE READ",
+            "serializable": "SERIALIZABLE",
+        }
+        if isolation is not None and (
+            not isinstance(isolation, str) or isolation not in levels
+        ):
+            raise ValueError(f"Invalid transaction isolation: {isolation!r}")
+        if readonly is not None and type(readonly) is not bool:
+            raise ValueError("readonly must be a bool or None")
+        if self._scope_in_transaction():
+            raise QueryError("Transaction options cannot be set on a savepoint")
+
+        modes = []
+        if isolation is not None:
+            modes.append(f"ISOLATION LEVEL {levels[isolation]}")
+        if readonly is not None:
+            modes.append("READ ONLY" if readonly else "READ WRITE")
+        statement = "SET TRANSACTION " + ", ".join(modes)
+
+        await self._scoped_acquire()
+        try:
+            scope = self._scope()
+            assert scope is not None
+            if before_begin:
+                try:
+                    await self._scope_statement(scope, statement)
+                    await self._scoped_begin()
+                except BaseException:
+                    await self._discard_scope(scope)
+                    raise
+            else:
+                await self._scoped_begin()
+                try:
+                    await self._scope_statement(scope, statement)
+                except BaseException:
+                    await self._scoped_end(commit=False)
+                    raise
+        finally:
+            await self._scoped_release()
+
+    async def _discard_scope(self, scope: _Scope) -> None:
+        """Discard a scope whose transaction setup may have changed session state."""
+        self._end_scope(scope)
+        await self._unpin_connection(scope, "release")
+
     @abstractmethod
     async def commit(self) -> None:
         """Commit the current transaction."""

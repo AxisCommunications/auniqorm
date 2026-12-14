@@ -16,6 +16,7 @@ import asyncio
 import contextvars
 import threading
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -54,6 +55,15 @@ def test_context_manager_connects_and_disconnects(
         assert db.is_connected is True
         assert db.protocol == "sqlite"
     assert db.is_connected is False
+
+
+def test_transaction_forwards_options(db_url: str, monkeypatch) -> None:
+    with SyncDatabase(db_url, models=False) as db:
+        begin = AsyncMock()
+        monkeypatch.setattr(db._db._driver, "begin_with_options", begin)
+        with db.transaction(isolation="serializable", readonly=True):
+            pass
+        begin.assert_awaited_once_with(isolation="serializable", readonly=True)
 
 
 def test_insert_and_get_roundtrip(db_url: str, user_model: type[AUniqORMBase]) -> None:

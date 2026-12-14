@@ -357,17 +357,24 @@ class Database:
 
     # Transaction support
 
-    async def transaction(self) -> Transaction:
+    async def transaction(
+        self, *, isolation: str | None = None, readonly: bool | None = None
+    ) -> Transaction:
         """Start a new transaction.
 
         Session state set inside the transaction does not outlive it.
+
+        Args:
+            isolation: SQL isolation level, or None for the database default.
+            readonly: Whether to enforce a read-only transaction, or None for
+                the database default. Supported on PostgreSQL and MySQL.
 
         Returns:
             Transaction context manager
         """
         if self._driver is None:
             raise ConnectionError("Not connected to database")
-        return Transaction(self._driver)
+        return Transaction(self._driver, isolation=isolation, readonly=readonly)
 
     async def connection(self) -> PinnedConnection:
         """Pin a connection without starting a transaction.
@@ -408,11 +415,24 @@ class PinnedConnection:
 class Transaction:
     """Transaction context manager."""
 
-    def __init__(self, driver: BaseDriver) -> None:
+    def __init__(
+        self,
+        driver: BaseDriver,
+        *,
+        isolation: str | None = None,
+        readonly: bool | None = None,
+    ) -> None:
         self._driver = driver
+        self._isolation = isolation
+        self._readonly = readonly
 
     async def __aenter__(self) -> Transaction:
-        await self._driver.begin()
+        if self._isolation is None and self._readonly is None:
+            await self._driver.begin()
+        else:
+            await self._driver.begin_with_options(
+                isolation=self._isolation, readonly=self._readonly
+            )
         return self
 
     async def __aexit__(
