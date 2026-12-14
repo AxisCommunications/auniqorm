@@ -9,12 +9,12 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Unpack
 from urllib.parse import urlparse
 
 from auniqorm._paramstyle import normalize_many, normalize_query
 from auniqorm.collection import Collection
-from auniqorm.drivers import BaseDriver
+from auniqorm.drivers import BaseDriver, TransactionOptions
 from auniqorm.drivers.registry import DriverRegistry
 from auniqorm.exceptions import ConnectionError, QueryError
 from auniqorm.models import AUniqORMBase, AUniqORMBaseMeta, ModelRegistry
@@ -358,7 +358,11 @@ class Database:
     # Transaction support
 
     async def transaction(
-        self, *, isolation: str | None = None, readonly: bool | None = None
+        self,
+        *,
+        isolation: str | None = None,
+        readonly: bool | None = None,
+        **options: Unpack[TransactionOptions],
     ) -> Transaction:
         """Start a new transaction.
 
@@ -368,13 +372,17 @@ class Database:
             isolation: SQL isolation level, or None for the database default.
             readonly: Whether to enforce a read-only transaction, or None for
                 the database default. Supported on PostgreSQL and MySQL.
+            **options: Backend-specific transaction options, documented in
+                the transactions section of the README.
 
         Returns:
             Transaction context manager
         """
         if self._driver is None:
             raise ConnectionError("Not connected to database")
-        return Transaction(self._driver, isolation=isolation, readonly=readonly)
+        return Transaction(
+            self._driver, isolation=isolation, readonly=readonly, **options
+        )
 
     async def connection(self) -> PinnedConnection:
         """Pin a connection without starting a transaction.
@@ -421,17 +429,19 @@ class Transaction:
         *,
         isolation: str | None = None,
         readonly: bool | None = None,
+        **options: Unpack[TransactionOptions],
     ) -> None:
         self._driver = driver
         self._isolation = isolation
         self._readonly = readonly
+        self._options = options
 
     async def __aenter__(self) -> Transaction:
-        if self._isolation is None and self._readonly is None:
+        if self._isolation is None and self._readonly is None and not self._options:
             await self._driver.begin()
         else:
             await self._driver.begin_with_options(
-                isolation=self._isolation, readonly=self._readonly
+                isolation=self._isolation, readonly=self._readonly, **self._options
             )
         return self
 

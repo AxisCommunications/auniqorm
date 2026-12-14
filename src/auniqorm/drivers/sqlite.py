@@ -179,6 +179,17 @@ class SQLiteDriver(BaseDriver):
         self._open_db()
         await self._scoped_begin()
 
+    async def begin_with_options(
+        self, *, isolation: str | None, readonly: bool | None, **options: Any
+    ) -> None:
+        self._open_db()
+        await self._begin_sqlite_options(
+            isolation=isolation,
+            readonly=readonly,
+            options=options,
+            start=self._start_transaction_mode,
+        )
+
     async def acquire(self) -> None:
         """Pin to the current task; on one shared connection this only scopes
         transactions started inside the context."""
@@ -200,9 +211,12 @@ class SQLiteDriver(BaseDriver):
         return self._db, None
 
     async def _start_transaction(self, scope: Any) -> None:
+        await self._start_transaction_mode("")
+
+    async def _start_transaction_mode(self, mode: str) -> None:
         await self._gate.acquire()
         try:
-            await self._open_db().execute("BEGIN")
+            await self._open_db().execute(f"BEGIN {mode.upper()}" if mode else "BEGIN")
         except BaseException:
             self._gate.release()
             raise

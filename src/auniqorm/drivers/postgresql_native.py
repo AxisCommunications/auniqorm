@@ -224,13 +224,17 @@ class PostgresNativeDriver(BaseDriver):
         await self._guarded(self._scoped_begin(), "Begin")
 
     async def begin_with_options(
-        self, *, isolation: str | None, readonly: bool | None
+        self, *, isolation: str | None, readonly: bool | None, **options: Any
     ) -> None:
         if self._engine is None:
             raise QueryError("Not connected")
+        self._check_transaction_options(options, frozenset({"deferrable"}))
         try:
             await self._begin_sql_options(
-                isolation=isolation, readonly=readonly, before_begin=False
+                isolation=isolation,
+                readonly=readonly,
+                before_begin=False,
+                deferrable=options.get("deferrable"),
             )
         except (ValueError, QueryError):
             raise

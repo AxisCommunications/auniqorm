@@ -8,8 +8,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from bson import ObjectId, decode, encode
 from bson.codec_options import DEFAULT_CODEC_OPTIONS
+from pymongo import AsyncMongoClient
 from pymongo.errors import BulkWriteError as PyMongoBulkWriteError
 from pymongo.errors import OperationFailure
+from pymongo.read_concern import ReadConcern
+from pymongo.read_preferences import ReadPreference
+from pymongo.write_concern import WriteConcern
 
 import auniqorm.drivers.mongo as mongo
 from auniqorm.connection import Database
@@ -239,6 +243,81 @@ async def test_pymongo_transaction_passes_session(mongo_client) -> None:
         == "id"
     )
     collection.insert_one.assert_awaited_once_with({}, session=session)
+
+
+async def test_transaction_options_use_pymongo_with_native_enabled(
+    monkeypatch, mongo_client
+) -> None:
+    client, database = mongo_client
+    native = _native_engine(monkeypatch)
+    session = MagicMock()
+    session.start_transaction = AsyncMock()
+    session.commit_transaction = AsyncMock()
+    session.end_session = AsyncMock()
+    client.start_session.return_value = session
+    collection = database.__getitem__.return_value
+    collection.insert_one = AsyncMock(return_value=MagicMock(inserted_id="id"))
+    driver = mongo.MongoDriver("mongodb://localhost/example")
+    await driver.connect()
+    options = {
+        "read_concern": ReadConcern("snapshot"),
+        "write_concern": WriteConcern(w="majority"),
+        "read_preference": ReadPreference.PRIMARY,
+        "max_commit_time_ms": 1000,
+    }
+
+    await driver.begin_with_options(isolation=None, readonly=None, **options)
+    assert driver.in_transaction
+    session.start_transaction.assert_awaited_once_with(**options)
+    native.begin_transaction.assert_not_called()
+    with pytest.raises(QueryError, match="already active"):
+        await driver.begin()
+    await driver.execute(
+        '{"operation":"insert_one","collection":"users","document":{}}'
+    )
+    collection.insert_one.assert_awaited_once_with({}, session=session)
+    await driver.commit()
+    session.commit_transaction.assert_awaited_once()
+    session.end_session.assert_awaited_once()
+    assert not driver.in_transaction
+
+
+async def test_mongo_transaction_options_reject_and_clean_up(mongo_client) -> None:
+    client, _ = mongo_client
+    session = MagicMock()
+    session.start_transaction = AsyncMock(side_effect=ValueError("bad concern"))
+    session.end_session = AsyncMock()
+    client.start_session.return_value = session
+    driver = mongo.MongoDriver("mongodb://localhost/example")
+    await driver.connect()
+    with pytest.raises(QueryError, match="mode"):
+        await driver.begin_with_options(isolation=None, readonly=None, mode="immediate")
+    with pytest.raises(ValueError, match="bad concern"):
+        await driver.begin_with_options(
+            isolation=None, readonly=None, read_concern=ReadConcern("snapshot")
+        )
+    session.end_session.assert_awaited_once()
+    assert not driver.in_transaction
+
+
+async def test_transaction_options_with_actual_pymongo_session() -> None:
+    driver = mongo.MongoDriver("mongodb://127.0.0.1:1/example")
+    client = AsyncMongoClient("mongodb://127.0.0.1:1/example", connect=False)
+    driver._client = client
+    try:
+        await driver.begin_with_options(
+            isolation=None,
+            readonly=None,
+            read_concern=ReadConcern("snapshot"),
+            write_concern=WriteConcern(w="majority"),
+            read_preference=ReadPreference.PRIMARY,
+            max_commit_time_ms=1000,
+        )
+        assert driver._session.in_transaction
+        await driver.rollback()
+        assert not driver.in_transaction
+    finally:
+        await client.close()
 
 
 def test_native_opt_out(monkeypatch, mongo_client) -> None:

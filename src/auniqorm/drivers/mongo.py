@@ -779,13 +779,40 @@ class MongoDriver(BaseDriver):
             # such as a standalone server surface there, as with PyMongo.
             self._native_session = self._native.begin_transaction()
             return
+        await self._begin_pymongo_transaction()
+
+    async def _begin_pymongo_transaction(self, **options: Any) -> None:
         session = self._client.start_session()
         try:
-            await session.start_transaction()
+            await session.start_transaction(**options)
         except BaseException:
             await session.end_session()
             raise
         self._session = session
+
+    async def begin_with_options(
+        self, *, isolation: str | None, readonly: bool | None, **options: Any
+    ) -> None:
+        if self._client is None:
+            raise QueryError("Not connected")
+        self._check_transaction_options(
+            options,
+            frozenset(
+                {
+                    "read_concern",
+                    "write_concern",
+                    "read_preference",
+                    "max_commit_time_ms",
+                }
+            ),
+        )
+        if isolation is not None or readonly is not None:
+            raise QueryError(
+                "MongoDB does not support transaction isolation or readonly"
+            )
+        if self.in_transaction:
+            raise QueryError("Transaction already active")
+        await self._begin_pymongo_transaction(**options)
 
     async def commit(self) -> None:
         native, self._native_session = self._native_session, None

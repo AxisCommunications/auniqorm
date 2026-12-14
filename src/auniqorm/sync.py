@@ -49,10 +49,11 @@ import inspect
 import os
 import threading
 from collections.abc import AsyncIterator, Coroutine, Iterator
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, Unpack
 
 from auniqorm.collection import Collection
 from auniqorm.connection import Database
+from auniqorm.drivers import TransactionOptions
 from auniqorm.models import AUniqORMBase
 
 if TYPE_CHECKING:
@@ -272,21 +273,27 @@ def sync_model(model: type[AUniqORMBase]) -> _SyncModelProxy:
 class _SyncTransaction:
     """Blocking context manager wrapping an async ``Transaction``."""
 
-    __slots__ = ("_database", "_isolation", "_readonly", "_tx")
+    __slots__ = ("_database", "_isolation", "_options", "_readonly", "_tx")
 
     def __init__(
-        self, database: Database, *, isolation: str | None, readonly: bool | None
+        self,
+        database: Database,
+        *,
+        isolation: str | None,
+        readonly: bool | None,
+        **options: Unpack[TransactionOptions],
     ) -> None:
         self._database = database
         self._isolation = isolation
         self._readonly = readonly
+        self._options = options
         self._tx: Any = None
 
     def __enter__(self) -> _SyncTransaction:
         runner = _SyncRunner.get()
         self._tx = runner.run(
             self._database.transaction(
-                isolation=self._isolation, readonly=self._readonly
+                isolation=self._isolation, readonly=self._readonly, **self._options
             )
         )
         runner.run(self._tx.__aenter__())
@@ -471,9 +478,15 @@ class SyncDatabase:
     # ── Transactions / pinned connections ──────────────────────────────────
 
     def transaction(
-        self, *, isolation: str | None = None, readonly: bool | None = None
+        self,
+        *,
+        isolation: str | None = None,
+        readonly: bool | None = None,
+        **options: Unpack[TransactionOptions],
     ) -> _SyncTransaction:
-        return _SyncTransaction(self._db, isolation=isolation, readonly=readonly)
+        return _SyncTransaction(
+            self._db, isolation=isolation, readonly=readonly, **options
+        )
 
     def connection(self) -> _SyncPinnedConnection:
         return _SyncPinnedConnection(self._db)

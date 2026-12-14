@@ -104,6 +104,20 @@ async def test_streaming_and_transactions_use_the_bridge(db) -> None:
         assert (await items.find_one({"_id": 0}))["touched"] is True
 
 
+async def test_transaction_options_use_pymongo_session(db) -> None:
+    from pymongo.read_concern import ReadConcern
+    from pymongo.write_concern import WriteConcern
+
+    items = db.collection("items")
+    async with await db.transaction(
+        read_concern=ReadConcern("snapshot"),
+        write_concern=WriteConcern(w="majority"),
+    ):
+        await items.insert_one({"_id": 1})
+        assert await items.find_one({"_id": 1}) == {"_id": 1}
+    assert await items.find_one({"_id": 1}) == {"_id": 1}
+
+
 async def test_engine_works_from_another_event_loop(db) -> None:
     items = db.collection("items")
     await items.insert_one({"_id": 7})

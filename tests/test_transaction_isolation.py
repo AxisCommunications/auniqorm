@@ -336,6 +336,78 @@ async def test_invalid_or_unsupported_options_do_not_start_transaction(db) -> No
     assert not database._driver._live_scopes
 
 
+@pytest.mark.parametrize("mode", ["deferred", "immediate", "exclusive"])
+async def test_sqlite_transaction_modes(db, mode) -> None:
+    database, table = db
+    if database._protocol != "sqlite":
+        pytest.skip("SQLite transaction modes are backend-specific")
+    async with await database.connection():
+        async with await database.transaction(mode=mode):
+            await _insert(database, table, 1, mode)
+            with pytest.raises(QueryError, match="savepoint"):
+                async with await database.transaction(mode="deferred"):
+                    pass
+        assert await _labels(database, table) == [mode]
+        with pytest.raises(ValueError, match="mode"):
+            async with await database.transaction(mode="immediate; SELECT 1"):
+                pass
+        assert not database._driver.in_transaction
+
+
+async def test_sqlite_immediate_locks_other_connections(db) -> None:
+    import sqlite3
+
+    database, _ = db
+    if database._protocol != "sqlite":
+        pytest.skip("SQLite transaction modes are backend-specific")
+    other = Database(database._url, models=False)
+    await other.connect()
+    try:
+        await other.fetch_val("PRAGMA busy_timeout=0")
+        async with await database.transaction(mode="immediate"):
+            with pytest.raises((sqlite3.OperationalError, QueryError), match="locked"):
+                async with await other.transaction(mode="immediate"):
+                    pass
+        async with await other.transaction(mode="immediate"):
+            assert other._driver.in_transaction
+    finally:
+        await other.disconnect()
+
+
+async def test_postgres_deferrable_option_is_active(db) -> None:
+    database, _ = db
+    if database._protocol != "postgresql":
+        pytest.skip("deferrable is PostgreSQL-specific")
+    async with await database.transaction(
+        isolation="serializable", readonly=True, deferrable=True
+    ):
+        assert await database.fetch_val("SHOW transaction_deferrable") == "on"
+
+
+async def test_mysql_consistent_snapshot_precedes_first_read(db) -> None:
+    database, table = db
+    if database._protocol != "mysql":
+        pytest.skip("consistent_snapshot is MySQL-specific")
+    ready = asyncio.Event()
+
+    async def writer() -> None:
+        await ready.wait()
+        await _insert(database, table, 1, "other")
+
+    task = asyncio.create_task(writer())
+    try:
+        async with await database.transaction(
+            isolation="repeatable_read", consistent_snapshot=True
+        ):
+            ready.set()
+            await asyncio.wait_for(task, 5)
+            assert await database.fetch_val(f"SELECT COUNT(*) FROM {table}") == 0
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.parametrize(
     "param", DRIVERS[2:], ids=[driver[0] for driver in DRIVERS[2:]]
 )

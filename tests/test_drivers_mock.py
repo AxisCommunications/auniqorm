@@ -193,6 +193,57 @@ async def test_asyncpg_options_start_real_driver_transaction(monkeypatch):
     pool.release.assert_awaited_once_with(conn)
 
 
+@pytest.mark.parametrize("deferrable", [True, False])
+async def test_postgres_deferrable_option(transaction_option_driver, deferrable):
+    driver, _, events, is_mysql = transaction_option_driver
+    if is_mysql:
+        with pytest.raises(QueryError, match="deferrable"):
+            await driver.begin_with_options(
+                isolation=None, readonly=None, deferrable=deferrable
+            )
+        return
+    await driver.begin_with_options(
+        isolation="serializable", readonly=True, deferrable=deferrable
+    )
+    expected = "DEFERRABLE" if deferrable else "NOT DEFERRABLE"
+    assert events[-1] == (
+        f"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, {expected}"
+    )
+    await driver.commit()
+
+
+async def test_mysql_consistent_snapshot_option(transaction_option_driver):
+    driver, _, events, is_mysql = transaction_option_driver
+    if not is_mysql:
+        with pytest.raises(QueryError, match="consistent_snapshot"):
+            await driver.begin_with_options(
+                isolation=None, readonly=None, consistent_snapshot=True
+            )
+        return
+    await driver.begin_with_options(
+        isolation="repeatable_read", readonly=True, consistent_snapshot=True
+    )
+    assert events == [
+        "pin",
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        "START TRANSACTION WITH CONSISTENT SNAPSHOT",
+    ]
+    assert driver.in_transaction
+    await driver.commit()
+    assert not driver._live_scopes
+
+
+async def test_mysql_snapshot_requires_repeatable_read(transaction_option_driver):
+    driver, _, events, is_mysql = transaction_option_driver
+    if not is_mysql:
+        return
+    with pytest.raises(ValueError, match="repeatable_read"):
+        await driver.begin_with_options(
+            isolation="read_committed", readonly=None, consistent_snapshot=True
+        )
+    assert events == []
+
+
 async def _call(driver: Any, method: str, *args: Any) -> None:
     """Await a driver method, draining it if it is an async generator."""
     result = getattr(driver, method)(*args)

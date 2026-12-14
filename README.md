@@ -206,6 +206,35 @@ These options are not supported on SQLite or MongoDB and raise `QueryError`
 there. Nested transactions are savepoints and cannot set either option.
 Serializable transactions may need to be retried after serialization failures.
 
+Additional backend-specific options are available on both async and sync APIs:
+
+- PostgreSQL: `deferrable=True` or `False`. PostgreSQL only applies deferral to
+  serializable, read-only transactions.
+- MySQL: `consistent_snapshot=True`, together with
+  `isolation="repeatable_read"`, starts a consistent snapshot immediately.
+- SQLite: `mode="deferred"`, `"immediate"`, or `"exclusive"` controls when the
+  transaction takes locks.
+- MongoDB: `read_concern`, `write_concern`, and `read_preference` take PyMongo
+  objects; `max_commit_time_ms` takes an integer. Transactions with these
+  options run through PyMongo even when the native MongoDB driver is enabled.
+  PyMongo sessions do not support concurrent operations within a transaction.
+
+Options from another backend are rejected. Transaction options cannot be set
+on nested savepoints.
+
+For a streaming response, start the transaction inside the generator and do
+every read that must share the snapshot there:
+
+```python
+async def stream_accounts():
+    async with await db.transaction(isolation="repeatable_read", readonly=True):
+        async for row in db.iterate("SELECT * FROM accounts"):
+            yield encode_row(row)
+```
+
+The streaming framework must exhaust or close the generator on disconnect.
+A slow stream keeps its connection and snapshot open for its entire lifetime.
+
 - Tasks created inside a transaction that are still running after it ends get
   `QueryError` instead of reusing the released connection.
 - A transaction opened inside another one in the same task becomes a savepoint:
