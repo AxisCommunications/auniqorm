@@ -24,9 +24,11 @@ from auniqorm.exceptions import (
     BulkWriteError,
     ConnectionError,
     DriverNotFoundError,
+    ExportTooLargeError,
     QueryError,
     SchemaMigrationError,
 )
+from auniqorm.export import SpooledExport, spool_export
 from auniqorm.models import (
     Aggregate,
     AUniqORMBase,
@@ -59,6 +61,8 @@ __all__ = [
     "DeleteOne",
     "DeleteMany",
     "dynamic_model",
+    "spool_export",
+    "SpooledExport",
     "AUniqORMBase",
     "ModelRegistry",
     "Q",
@@ -86,5 +90,6 @@ __all__ = [
     "ConnectionError",
     "DriverNotFoundError",
     "QueryError",
+    "ExportTooLargeError",
     "SchemaMigrationError",
 ]

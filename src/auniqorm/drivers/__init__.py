@@ -6,14 +6,37 @@
 
 """aUniqORM abstract base driver interface for database backends."""
 
+from __future__ import annotations
+
 import contextlib
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextvars import ContextVar
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from auniqorm.drivers.registry import DriverRegistry
 from auniqorm.exceptions import QueryError
+
+if TYPE_CHECKING:
+    from pymongo.read_concern import ReadConcern
+    from pymongo.read_preferences import _ServerMode
+    from pymongo.write_concern import WriteConcern
+else:
+    ReadConcern = Any
+    _ServerMode = Any
+    WriteConcern = Any
+
+
+class TransactionOptions(TypedDict, total=False):
+    """Backend-specific options for a transaction."""
+
+    deferrable: bool | None
+    consistent_snapshot: bool | None
+    mode: Literal["deferred", "immediate", "exclusive"] | None
+    read_concern: ReadConcern | None
+    write_concern: WriteConcern | None
+    read_preference: _ServerMode | None
+    max_commit_time_ms: int | None
 
 
 class _Scope:
@@ -169,6 +192,138 @@ class BaseDriver(ABC):
     async def begin(self) -> None:
         """Begin a transaction."""
         ...
+
+    async def begin_with_options(
+        self, *, isolation: str | None, readonly: bool | None, **options: Any
+    ) -> None:
+        """Begin a transaction with explicitly requested backend options."""
+        names = list(options)
+        if isolation is not None:
+            names.append("isolation")
+        if readonly is not None:
+            names.append("readonly")
+        raise QueryError(
+            f"{type(self).__name__} does not support transaction option(s): "
+            f"{', '.join(sorted(names))}"
+        )
+
+    def _check_transaction_options(
+        self, options: dict[str, Any], supported: frozenset[str]
+    ) -> None:
+        unsupported = options.keys() - supported
+        if unsupported:
+            raise QueryError(
+                f"{type(self).__name__} does not support transaction option(s): "
+                f"{', '.join(sorted(unsupported))}"
+            )
+
+    async def _begin_sql_options(
+        self,
+        *,
+        isolation: str | None,
+        readonly: bool | None,
+        before_begin: bool,
+        deferrable: bool | None = None,
+        consistent_snapshot: bool | None = None,
+    ) -> None:
+        levels = {
+            "read_uncommitted": "READ UNCOMMITTED",
+            "read_committed": "READ COMMITTED",
+            "repeatable_read": "REPEATABLE READ",
+            "serializable": "SERIALIZABLE",
+        }
+        if isolation is not None and (
+            not isinstance(isolation, str) or isolation not in levels
+        ):
+            raise ValueError(f"Invalid transaction isolation: {isolation!r}")
+        if readonly is not None and type(readonly) is not bool:
+            raise ValueError("readonly must be a bool or None")
+        if deferrable is not None and type(deferrable) is not bool:
+            raise ValueError("deferrable must be a bool or None")
+        if consistent_snapshot is not None and type(consistent_snapshot) is not bool:
+            raise ValueError("consistent_snapshot must be a bool or None")
+        if consistent_snapshot and isolation != "repeatable_read":
+            raise ValueError("consistent_snapshot requires isolation='repeatable_read'")
+        if self._scope_in_transaction():
+            raise QueryError("Transaction options cannot be set on a savepoint")
+
+        modes = []
+        if isolation is not None:
+            modes.append(f"ISOLATION LEVEL {levels[isolation]}")
+        if readonly is not None:
+            modes.append("READ ONLY" if readonly else "READ WRITE")
+        if deferrable is not None:
+            modes.append("DEFERRABLE" if deferrable else "NOT DEFERRABLE")
+        if not modes and not consistent_snapshot:
+            await self._scoped_begin()
+            return
+        statement = "SET TRANSACTION " + ", ".join(modes)
+
+        await self._scoped_acquire()
+        try:
+            scope = self._scope()
+            assert scope is not None
+            if before_begin:
+                try:
+                    if modes:
+                        await self._scope_statement(scope, statement)
+                    if consistent_snapshot:
+                        await self._scope_statement(
+                            scope, "START TRANSACTION WITH CONSISTENT SNAPSHOT"
+                        )
+                        scope.depth = 1
+                    else:
+                        await self._scoped_begin()
+                except BaseException:
+                    await self._discard_scope(scope)
+                    raise
+            else:
+                await self._scoped_begin()
+                try:
+                    await self._scope_statement(scope, statement)
+                except BaseException:
+                    await self._scoped_end(commit=False)
+                    raise
+        finally:
+            await self._scoped_release()
+
+    async def _discard_scope(self, scope: _Scope) -> None:
+        """Discard a scope whose transaction setup may have changed session state."""
+        self._end_scope(scope)
+        await self._unpin_connection(scope, "release")
+
+    async def _begin_sqlite_options(
+        self,
+        *,
+        isolation: str | None,
+        readonly: bool | None,
+        options: dict[str, Any],
+        start: Callable[[str], Awaitable[None]],
+    ) -> None:
+        self._check_transaction_options(options, frozenset({"mode"}))
+        if isolation is not None or readonly is not None:
+            raise QueryError(
+                "SQLite does not support transaction isolation or readonly"
+            )
+        mode = options.get("mode")
+        if mode is not None and (
+            not isinstance(mode, str)
+            or mode not in {"deferred", "immediate", "exclusive"}
+        ):
+            raise ValueError(f"Invalid SQLite transaction mode: {mode!r}")
+        if self._scope_in_transaction():
+            raise QueryError("Transaction options cannot be set on a savepoint")
+        if mode is None:
+            await self._scoped_begin()
+            return
+        await self._scoped_acquire()
+        try:
+            scope = self._scope()
+            assert scope is not None
+            await start(mode)
+            scope.depth = 1
+        finally:
+            await self._scoped_release()
 
     @abstractmethod
     async def commit(self) -> None:

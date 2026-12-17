@@ -223,6 +223,24 @@ class PostgresNativeDriver(BaseDriver):
             raise QueryError("Not connected")
         await self._guarded(self._scoped_begin(), "Begin")
 
+    async def begin_with_options(
+        self, *, isolation: str | None, readonly: bool | None, **options: Any
+    ) -> None:
+        if self._engine is None:
+            raise QueryError("Not connected")
+        self._check_transaction_options(options, frozenset({"deferrable"}))
+        try:
+            await self._begin_sql_options(
+                isolation=isolation,
+                readonly=readonly,
+                before_begin=False,
+                deferrable=options.get("deferrable"),
+            )
+        except (ValueError, QueryError):
+            raise
+        except Exception as exc:
+            raise QueryError(f"Begin failed: {exc}") from exc
+
     async def acquire(self) -> None:
         """Pin a connection to the current task (explicit connection() context)."""
         if self._engine is None:

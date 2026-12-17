@@ -191,6 +191,97 @@ separate web requests, each get their own transaction; statements from other
 tasks never run inside it, read its uncommitted changes, or commit or roll it
 back. With `SyncDatabase`, a transaction belongs to the thread that opened it.
 
+PostgreSQL and MySQL transactions also accept `isolation` and `readonly`:
+
+```python
+async with await db.transaction(isolation="repeatable_read", readonly=True):
+    rows = await db.fetch_all("SELECT * FROM accounts")
+```
+
+The synchronous API accepts the same keyword arguments. Isolation levels are
+`read_uncommitted`, `read_committed`, `repeatable_read`, and `serializable`;
+their actual semantics are defined by the database. `readonly=False` explicitly
+requests a read-write transaction. Omitted options use the database defaults.
+These options are not supported on SQLite or MongoDB and raise `QueryError`
+there. Nested transactions are savepoints and cannot set either option.
+Serializable transactions may need to be retried after serialization failures.
+
+Additional backend-specific options are available on both async and sync APIs:
+
+- PostgreSQL: `deferrable=True` or `False`. PostgreSQL only applies deferral to
+  serializable, read-only transactions.
+- MySQL: `consistent_snapshot=True`, together with
+  `isolation="repeatable_read"`, starts a consistent snapshot immediately.
+- SQLite: `mode="deferred"`, `"immediate"`, or `"exclusive"` controls when the
+  transaction takes locks.
+- MongoDB: `read_concern`, `write_concern`, and `read_preference` take PyMongo
+  objects; `max_commit_time_ms` takes an integer. Transactions with these
+  options run through PyMongo even when the native MongoDB driver is enabled.
+  PyMongo sessions do not support concurrent operations within a transaction.
+
+Options from another backend are rejected. Transaction options cannot be set
+on nested savepoints.
+
+For a streaming response, start the transaction inside the generator and do
+every read that must share the snapshot there:
+
+```python
+async def stream_accounts():
+    async with await db.transaction(isolation="repeatable_read", readonly=True):
+        async for row in db.iterate("SELECT * FROM accounts"):
+            yield encode_row(row)
+```
+
+The streaming framework must exhaust or close the generator on disconnect.
+A slow stream keeps its connection and snapshot open for its entire lifetime.
+
+For exports where holding that snapshot during download is too costly, prepare
+the output before starting the HTTP response:
+
+```python
+from contextlib import aclosing
+
+from auniqorm import spool_export
+
+async def produce():
+    balance = await db.fetch_val("SELECT ...")
+    yield encode_balance(balance)
+    # All other reads must use the same db and happen in this generator.
+    async with aclosing(db.iterate("SELECT ...")) as rows:
+        async for row in rows:
+            yield encode_row(row)
+
+spool = await spool_export(db, produce, max_bytes=100_000_000, timeout=60)
+
+async def body():
+    async with spool:
+        async for chunk in spool.iter_chunks():
+            yield chunk
+
+# Give body() to the HTTP framework. If it is never started, explicitly call
+# await spool.aclose() from the response's cleanup hook.
+```
+
+`spool_export` finishes its transaction before returning. It uses a read-only
+repeatable-read transaction for PostgreSQL and MySQL, a SQLite transaction
+(rejecting `read_uncommitted`), or a MongoDB snapshot transaction committed with
+majority write concern. The producer must only read, use the same `Database`,
+and not use parallel operations on one transaction. SQLite and MongoDB do not
+enforce read-only behavior here. Existing transactions or pinned connections
+are rejected.
+
+Oversized output raises `ExportTooLargeError`; preparation timeout raises
+`TimeoutError`. Producer and database errors also propagate, before the
+response is started. The private temporary file is deleted when closed.
+The byte limit applies to output, not memory allocated by the producer. The
+timeout covers transaction acquisition and preparation; cancellation cleanup
+or blocking operations can extend it. Limit concurrent exports and protect
+the temporary-file storage appropriately for sensitive data. Use HTTP timeouts
+to limit how long completed spools are retained during downloads. Preparation
+adds disk I/O and delays the first response byte; direct streaming remains
+available. CPU-only encoding can be parallelized with bounded buffering,
+without sharing the transaction's connection concurrently.
+
 - Tasks created inside a transaction that are still running after it ends get
   `QueryError` instead of reusing the released connection.
 - A transaction opened inside another one in the same task becomes a savepoint:

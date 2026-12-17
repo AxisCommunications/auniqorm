@@ -185,6 +185,7 @@ fn is_text_statement(sql: &str) -> bool {
     };
     match words.as_slice() {
         ["BEGIN" | "COMMIT" | "ROLLBACK"] => true,
+        ["START", "TRANSACTION", "WITH", "CONSISTENT", "SNAPSHOT"] => true,
         ["SAVEPOINT", name]
         | ["RELEASE", "SAVEPOINT", name]
         | ["ROLLBACK", "TO", name]
@@ -781,6 +782,7 @@ mod tests {
         for ok in [
             "BEGIN",
             "commit",
+            "START TRANSACTION WITH CONSISTENT SNAPSHOT",
             "SAVEPOINT a_1",
             "release savepoint sp",
             "ROLLBACK TO SAVEPOINT _x9",
@@ -794,6 +796,7 @@ mod tests {
             "SAVEPOINT `a`",
             "SAVEPOINT 1a",
             "BEGIN WORK; X",
+            "START TRANSACTION WITH CONSISTENT SNAPSHOT; DROP TABLE t",
             "SELECT 1",
             "",
         ] {

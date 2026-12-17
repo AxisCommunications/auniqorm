@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import os
 import threading
 import time
 import uuid
+from urllib.parse import urlparse
 
 import pytest
 
-from auniqorm import Database
+from auniqorm import Database, spool_export
 from auniqorm.exceptions import ConnectionError, QueryError
 from auniqorm.sync import SyncDatabase
 
@@ -34,6 +36,9 @@ DRIVERS = [
 
 def _configure(param, monkeypatch, tmp_path) -> str:
     _, url, env, native, module, port = param
+    if port is not None:
+        url = os.environ.get(f"{env}_TEST_URL", url)
+        port = urlparse(url).port
     if importlib.util.find_spec(module) is None:
         pytest.skip(f"{module} is not installed")
     if port is not None and not reachable(port):
@@ -254,6 +259,197 @@ async def test_pinned_connection_scopes_its_transactions(db) -> None:
 
     assert not database._driver._live_scopes
     assert await _labels(database, table) == ["pinned", "committed", "after"]
+
+
+@pytest.mark.parametrize(
+    "isolation,expected", [("read_committed", 1), ("repeatable_read", 0)]
+)
+async def test_transaction_isolation_options(db, isolation, expected) -> None:
+    database, table = db
+    if database._protocol not in {"postgresql", "mysql"}:
+        pytest.skip("transaction options are not supported by this backend")
+    ready = asyncio.Event()
+    written = asyncio.Event()
+
+    async def writer() -> None:
+        await ready.wait()
+        try:
+            await _insert(database, table, 1, "other")
+        finally:
+            written.set()
+
+    task = asyncio.create_task(writer())
+    try:
+        async with await database.transaction(isolation=isolation):
+            assert await database.fetch_val(f"SELECT COUNT(*) FROM {table}") == 0
+            ready.set()
+            await asyncio.wait_for(written.wait(), 5)
+            await task
+            assert await database.fetch_val(f"SELECT COUNT(*) FROM {table}") == expected
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_readonly_and_pinned_connection_options(db) -> None:
+    database, table = db
+    if database._protocol not in {"postgresql", "mysql"}:
+        pytest.skip("transaction options are not supported by this backend")
+    async with await database.connection():
+        with pytest.raises(QueryError):
+            async with await database.transaction(readonly=True):
+                await _insert(database, table, 1, "blocked")
+        async with await database.transaction(readonly=False, isolation="serializable"):
+            await _insert(database, table, 2, "allowed")
+        assert await _labels(database, table) == ["allowed"]
+
+
+async def test_nested_options_are_rejected_without_affecting_outer(db) -> None:
+    database, table = db
+    if database._protocol not in {"postgresql", "mysql"}:
+        pytest.skip("transaction options are not supported by this backend")
+    async with await database.transaction():
+        with pytest.raises(QueryError, match="savepoint"):
+            async with await database.transaction(readonly=True):
+                pass
+        await _insert(database, table, 1, "outer")
+    assert await _labels(database, table) == ["outer"]
+
+
+async def test_invalid_or_unsupported_options_do_not_start_transaction(db) -> None:
+    database, _ = db
+    if database._protocol in {"postgresql", "mysql"}:
+        with pytest.raises(ValueError, match="isolation"):
+            async with await database.transaction(
+                isolation="serializable; DROP TABLE x"
+            ):
+                pass
+        with pytest.raises(ValueError, match="readonly"):
+            async with await database.transaction(readonly="yes"):
+                pass
+    else:
+        with pytest.raises(QueryError, match="does not support"):
+            async with await database.transaction(readonly=True):
+                pass
+    assert not database._driver.in_transaction
+    assert not database._driver._live_scopes
+
+
+@pytest.mark.parametrize("mode", ["deferred", "immediate", "exclusive"])
+async def test_sqlite_transaction_modes(db, mode) -> None:
+    database, table = db
+    if database._protocol != "sqlite":
+        pytest.skip("SQLite transaction modes are backend-specific")
+    async with await database.connection():
+        async with await database.transaction(mode=mode):
+            await _insert(database, table, 1, mode)
+            with pytest.raises(QueryError, match="savepoint"):
+                async with await database.transaction(mode="deferred"):
+                    pass
+        assert await _labels(database, table) == [mode]
+        with pytest.raises(ValueError, match="mode"):
+            async with await database.transaction(mode="immediate; SELECT 1"):
+                pass
+        assert not database._driver.in_transaction
+
+
+async def test_sqlite_immediate_locks_other_connections(db) -> None:
+    import sqlite3
+
+    database, _ = db
+    if database._protocol != "sqlite":
+        pytest.skip("SQLite transaction modes are backend-specific")
+    other = Database(database._url, models=False)
+    await other.connect()
+    try:
+        await other.fetch_val("PRAGMA busy_timeout=0")
+        async with await database.transaction(mode="immediate"):
+            with pytest.raises((sqlite3.OperationalError, QueryError), match="locked"):
+                async with await other.transaction(mode="immediate"):
+                    pass
+        async with await other.transaction(mode="immediate"):
+            assert other._driver.in_transaction
+    finally:
+        await other.disconnect()
+
+
+async def test_spooled_export_keeps_a_consistent_snapshot(db) -> None:
+    database, table = db
+    other = Database(database._url, models=False)
+    await other.connect()
+    ready = asyncio.Event()
+
+    async def writer():
+        await ready.wait()
+        await _insert(other, table, 1, "other")
+
+    task = asyncio.create_task(writer())
+
+    async def produce():
+        yield str(await database.fetch_val(f"SELECT COUNT(*) FROM {table}")).encode()
+        ready.set()
+        await asyncio.wait_for(task, 5)
+        yield str(await database.fetch_val(f"SELECT COUNT(*) FROM {table}")).encode()
+
+    try:
+        spool = await spool_export(database, produce, max_bytes=2, timeout=10)
+        assert not database._driver.in_transaction
+        async with spool:
+            assert b"".join([chunk async for chunk in spool.iter_chunks()]) == b"00"
+        assert await database.fetch_val(f"SELECT COUNT(*) FROM {table}") == 1
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await other.disconnect()
+
+
+async def test_postgres_deferrable_option_is_active(db) -> None:
+    database, _ = db
+    if database._protocol != "postgresql":
+        pytest.skip("deferrable is PostgreSQL-specific")
+    async with await database.transaction(
+        isolation="serializable", readonly=True, deferrable=True
+    ):
+        assert await database.fetch_val("SHOW transaction_deferrable") == "on"
+
+
+async def test_mysql_consistent_snapshot_precedes_first_read(db) -> None:
+    database, table = db
+    if database._protocol != "mysql":
+        pytest.skip("consistent_snapshot is MySQL-specific")
+    ready = asyncio.Event()
+
+    async def writer() -> None:
+        await ready.wait()
+        await _insert(database, table, 1, "other")
+
+    task = asyncio.create_task(writer())
+    try:
+        async with await database.transaction(
+            isolation="repeatable_read", consistent_snapshot=True
+        ):
+            ready.set()
+            await asyncio.wait_for(task, 5)
+            assert await database.fetch_val(f"SELECT COUNT(*) FROM {table}") == 0
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "param", DRIVERS[2:], ids=[driver[0] for driver in DRIVERS[2:]]
+)
+def test_sync_transaction_options(param, monkeypatch, tmp_path) -> None:
+    url = _configure(param, monkeypatch, tmp_path)
+    with SyncDatabase(url, models=False) as database:
+        with database.transaction(isolation="serializable", readonly=True):
+            assert database.fetch_val("SELECT 1") == 1
+            with pytest.raises(QueryError, match="savepoint"):
+                with database.transaction(readonly=False):
+                    pass
 
 
 @pytest.mark.parametrize("param", DRIVERS, ids=[driver[0] for driver in DRIVERS])

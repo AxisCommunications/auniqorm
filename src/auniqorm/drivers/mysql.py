@@ -236,6 +236,19 @@ class MySQLDriver(BaseDriver):
             raise QueryError("Not connected")
         await self._scoped_begin()
 
+    async def begin_with_options(
+        self, *, isolation: str | None, readonly: bool | None, **options: Any
+    ) -> None:
+        if self._pool is None:
+            raise QueryError("Not connected")
+        self._check_transaction_options(options, frozenset({"consistent_snapshot"}))
+        await self._begin_sql_options(
+            isolation=isolation,
+            readonly=readonly,
+            before_begin=True,
+            consistent_snapshot=options.get("consistent_snapshot"),
+        )
+
     async def acquire(self) -> None:
         """Pin a connection to the current task (explicit connection() context)."""
         if self._pool is None:
@@ -266,6 +279,12 @@ class MySQLDriver(BaseDriver):
     async def _scope_statement(self, scope: Any, sql: str) -> None:
         async with scope.conn.cursor() as cursor:
             await cursor.execute(sql)
+
+    async def _discard_scope(self, scope: Any) -> None:
+        self._end_scope(scope)
+        scope.conn.close()
+        if self._pool is not None:
+            self._pool.release(scope.conn)
 
     async def _unpin_connection(self, scope: Any, end: str) -> None:
         try:

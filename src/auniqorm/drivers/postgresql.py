@@ -217,6 +217,19 @@ class PostgresAsyncpgDriver(BaseDriver):
             raise QueryError("Not connected")
         await self._scoped_begin()
 
+    async def begin_with_options(
+        self, *, isolation: str | None, readonly: bool | None, **options: Any
+    ) -> None:
+        if self._pool is None:
+            raise QueryError("Not connected")
+        self._check_transaction_options(options, frozenset({"deferrable"}))
+        await self._begin_sql_options(
+            isolation=isolation,
+            readonly=readonly,
+            before_begin=False,
+            deferrable=options.get("deferrable"),
+        )
+
     async def acquire(self) -> None:
         """Pin a connection to the current task (explicit connection() context)."""
         if self._pool is None:

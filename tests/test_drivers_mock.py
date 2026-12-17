@@ -35,6 +35,215 @@ STREAM_CALLS = [
 ]
 
 
+@pytest.fixture(params=["postgresql", "postgresql_native", "mysql", "mysql_native"])
+def transaction_option_driver(request, monkeypatch):
+    from importlib import import_module
+
+    module = import_module(f"auniqorm.drivers.{request.param}")
+    class_name = {
+        "postgresql": "PostgresAsyncpgDriver",
+        "postgresql_native": "PostgresNativeDriver",
+        "mysql": "MySQLDriver",
+        "mysql_native": "MySQLNativeDriver",
+    }[request.param]
+    dependency = (
+        "auniqorm_native"
+        if request.param.endswith("_native")
+        else "asyncpg"
+        if request.param == "postgresql"
+        else "aiomysql"
+    )
+    monkeypatch.setattr(module, dependency, MagicMock())
+    driver = getattr(module, class_name)("mysql://localhost/db")
+    if request.param.endswith("_native"):
+        driver._engine = MagicMock()
+    else:
+        driver._pool = MagicMock()
+    events = []
+    conn = MagicMock()
+    conn.closed = False
+
+    async def pin(*, begin):
+        assert not begin
+        events.append("pin")
+        return conn, None
+
+    async def start(scope):
+        events.append("begin")
+
+    async def statement(scope, sql):
+        events.append(sql)
+
+    async def finish(scope, *, commit):
+        events.append("commit" if commit else "rollback")
+
+    async def unpin(scope, end):
+        events.append(f"release:{end}")
+
+    monkeypatch.setattr(driver, "_pin_connection", pin)
+    monkeypatch.setattr(driver, "_start_transaction", start)
+    monkeypatch.setattr(driver, "_scope_statement", statement)
+    monkeypatch.setattr(driver, "_finish_transaction", finish)
+    monkeypatch.setattr(driver, "_unpin_connection", unpin)
+    return driver, conn, events, request.param.startswith("mysql")
+
+
+async def test_transaction_options_on_each_sql_driver(transaction_option_driver):
+    driver, _, events, is_mysql = transaction_option_driver
+    await driver.begin_with_options(isolation="repeatable_read", readonly=True)
+    statement = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    assert events == (
+        ["pin", statement, "begin"] if is_mysql else ["pin", "begin", statement]
+    )
+    assert driver.in_transaction
+    await driver.commit()
+    assert events[-1] == "release:commit"
+    assert not driver._live_scopes
+
+
+async def test_option_setup_failure_cleans_up(transaction_option_driver, monkeypatch):
+    driver, conn, events, is_mysql = transaction_option_driver
+
+    async def fail_statement(scope, sql):
+        raise RuntimeError("setup failed")
+
+    monkeypatch.setattr(driver, "_scope_statement", fail_statement)
+    with pytest.raises((RuntimeError, QueryError), match="setup failed"):
+        await driver.begin_with_options(isolation=None, readonly=False)
+    assert not driver._live_scopes
+    assert not driver.in_transaction
+    if is_mysql and type(driver).__name__ == "MySQLDriver":
+        conn.close.assert_called_once()
+        driver._pool.release.assert_called_once_with(conn)
+    else:
+        assert events[-1] == "release:release"
+    if not is_mysql:
+        assert "rollback" in events
+
+
+async def test_nested_transaction_options_are_rejected(transaction_option_driver):
+    driver, _, events, _ = transaction_option_driver
+    await driver.begin_with_options(isolation="serializable", readonly=None)
+    previous = list(events)
+    with pytest.raises(QueryError, match="savepoint"):
+        await driver.begin_with_options(isolation=None, readonly=False)
+    assert events == previous
+    assert driver.in_transaction
+    await driver.rollback()
+
+
+@pytest.mark.parametrize(
+    "isolation,readonly",
+    [("serializable; SELECT 1", None), (None, "yes"), (None, 1)],
+)
+async def test_invalid_transaction_options(
+    transaction_option_driver, isolation, readonly
+):
+    driver, _, events, _ = transaction_option_driver
+    with pytest.raises(ValueError):
+        await driver.begin_with_options(isolation=isolation, readonly=readonly)
+    assert events == []
+
+
+async def test_mysql_begin_failure_discards_pinned_scope(
+    transaction_option_driver, monkeypatch
+):
+    driver, conn, events, is_mysql = transaction_option_driver
+    if not is_mysql:
+        pytest.skip("MySQL applies transaction options before BEGIN")
+    await driver.acquire()
+
+    async def fail_begin(scope):
+        raise RuntimeError("begin failed")
+
+    monkeypatch.setattr(driver, "_start_transaction", fail_begin)
+    with pytest.raises((RuntimeError, QueryError), match="begin failed"):
+        await driver.begin_with_options(isolation="serializable", readonly=True)
+    assert not driver._live_scopes
+    assert not driver.in_transaction
+    if type(driver).__name__ == "MySQLDriver":
+        conn.close.assert_called_once()
+    else:
+        assert events[-1] == "release:release"
+
+
+async def test_asyncpg_options_start_real_driver_transaction(monkeypatch):
+    from auniqorm.drivers import postgresql
+
+    monkeypatch.setattr(postgresql, "asyncpg", MagicMock())
+    driver = postgresql.PostgresAsyncpgDriver("postgresql://localhost/db")
+    transaction = MagicMock()
+    transaction.start = AsyncMock()
+    transaction.commit = AsyncMock()
+    conn = MagicMock()
+    conn.transaction.return_value = transaction
+    conn.execute = AsyncMock()
+    pool = MagicMock()
+    pool.acquire = AsyncMock(return_value=conn)
+    pool.release = AsyncMock()
+    driver._pool = pool
+
+    await driver.begin_with_options(isolation="read_committed", readonly=False)
+    transaction.start.assert_awaited_once()
+    conn.execute.assert_awaited_once_with(
+        "SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ WRITE"
+    )
+    await driver.commit()
+    transaction.commit.assert_awaited_once()
+    pool.release.assert_awaited_once_with(conn)
+
+
+@pytest.mark.parametrize("deferrable", [True, False])
+async def test_postgres_deferrable_option(transaction_option_driver, deferrable):
+    driver, _, events, is_mysql = transaction_option_driver
+    if is_mysql:
+        with pytest.raises(QueryError, match="deferrable"):
+            await driver.begin_with_options(
+                isolation=None, readonly=None, deferrable=deferrable
+            )
+        return
+    await driver.begin_with_options(
+        isolation="serializable", readonly=True, deferrable=deferrable
+    )
+    expected = "DEFERRABLE" if deferrable else "NOT DEFERRABLE"
+    assert events[-1] == (
+        f"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, {expected}"
+    )
+    await driver.commit()
+
+
+async def test_mysql_consistent_snapshot_option(transaction_option_driver):
+    driver, _, events, is_mysql = transaction_option_driver
+    if not is_mysql:
+        with pytest.raises(QueryError, match="consistent_snapshot"):
+            await driver.begin_with_options(
+                isolation=None, readonly=None, consistent_snapshot=True
+            )
+        return
+    await driver.begin_with_options(
+        isolation="repeatable_read", readonly=True, consistent_snapshot=True
+    )
+    assert events == [
+        "pin",
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+        "START TRANSACTION WITH CONSISTENT SNAPSHOT",
+    ]
+    assert driver.in_transaction
+    await driver.commit()
+    assert not driver._live_scopes
+
+
+async def test_mysql_snapshot_requires_repeatable_read(transaction_option_driver):
+    driver, _, events, is_mysql = transaction_option_driver
+    if not is_mysql:
+        return
+    with pytest.raises(ValueError, match="repeatable_read"):
+        await driver.begin_with_options(
+            isolation="read_committed", readonly=None, consistent_snapshot=True
+        )
+    assert events == []
+
+
 async def _call(driver: Any, method: str, *args: Any) -> None:
     """Await a driver method, draining it if it is an async generator."""
     result = getattr(driver, method)(*args)

@@ -171,6 +171,18 @@ class SQLiteNativeDriver(BaseDriver):
             raise QueryError("Not connected")
         await self._scoped_begin()
 
+    async def begin_with_options(
+        self, *, isolation: str | None, readonly: bool | None, **options: Any
+    ) -> None:
+        if self._engine is None:
+            raise QueryError("Not connected")
+        await self._begin_sqlite_options(
+            isolation=isolation,
+            readonly=readonly,
+            options=options,
+            start=self._start_transaction_mode,
+        )
+
     async def acquire(self) -> None:
         """Pin to the current task; on one shared connection this only scopes
         transactions started inside the context."""
@@ -193,9 +205,15 @@ class SQLiteNativeDriver(BaseDriver):
         return self._engine, None
 
     async def _start_transaction(self, scope: Any) -> None:
+        await self._start_transaction_mode("")
+
+    async def _start_transaction_mode(self, mode: str) -> None:
         await self._gate.acquire()
         try:
-            self._engine.begin()
+            if mode:
+                self._engine.execute(f"BEGIN {mode.upper()}", None)
+            else:
+                self._engine.begin()
         except BaseException as e:
             self._gate.release()
             raise QueryError(f"Begin failed: {e}") from e
